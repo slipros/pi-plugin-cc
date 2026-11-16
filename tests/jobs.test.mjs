@@ -65,7 +65,9 @@ test("a tracked job records its result and stays readable afterwards", async () 
     assert.equal(stored.pid, null);
     assert.equal(stored.rendered, "# result\n");
 
-    const { job: resolved, stored: storedResult } = resolveResultJob(workspaceRoot);
+    // Explicitly addressed: without a bound work, "the newest finished job in
+    // this directory" is no longer an answer this command accepts.
+    const { job: resolved, stored: storedResult } = resolveResultJob(workspaceRoot, "pi-1");
     assert.equal(resolved.id, "pi-1");
     assert.equal(storedResult.sessionId, "session-9");
   });
@@ -153,21 +155,25 @@ test("a job started from another directory is found by id, not reported missing"
   });
 });
 
-test("result refuses to guess while only unfinished jobs exist", () => {
+test("result without an id refuses when the session is bound to no work", () => {
   withWorkspace((workspaceRoot) => {
-    assert.throws(() => resolveResultJob(workspaceRoot), /No pi jobs have been recorded/);
+    // The refusal is the point: a job in this directory may belong to another
+    // work, and answering with it read the neighbour's result as this work's.
+    assert.throws(() => resolveResultJob(workspaceRoot), /without a work context/);
     upsertJob(workspaceRoot, { id: "pi-run", kind: "delegate", status: "running", pid: process.pid, createdAt: new Date().toISOString() });
-    assert.throws(() => resolveResultJob(workspaceRoot), /No finished pi job yet/);
+    assert.throws(() => resolveResultJob(workspaceRoot), /without a work context/);
+    // Named, it is answered as before.
+    assert.equal(resolveResultJob(workspaceRoot, "pi-run").job.id, "pi-run");
   });
 });
 
-test("cancel needs an explicit id when several jobs run", () => {
+test("cancel without an id refuses when the session is bound to no work", () => {
   withWorkspace((workspaceRoot) => {
-    assert.throws(() => resolveCancelableJob(workspaceRoot), /No running pi job/);
+    assert.throws(() => resolveCancelableJob(workspaceRoot), /without a work context/);
     upsertJob(workspaceRoot, { id: "pi-a", kind: "delegate", status: "running", pid: process.pid, createdAt: "2030-01-01T00:00:00.000Z" });
-    assert.equal(resolveCancelableJob(workspaceRoot).id, "pi-a");
+    assert.equal(resolveCancelableJob(workspaceRoot, "pi-a").id, "pi-a");
     upsertJob(workspaceRoot, { id: "pi-b", kind: "review", status: "running", pid: process.pid, createdAt: "2030-01-02T00:00:00.000Z" });
-    assert.throws(() => resolveCancelableJob(workspaceRoot), /Multiple pi jobs are running/);
+    assert.throws(() => resolveCancelableJob(workspaceRoot), /without a work context/);
   });
 });
 

@@ -81,6 +81,11 @@ function rotateIfLarge(filePath) {
  * Never throws and never blocks: it is called from the last moments of a job,
  * after the result is already on disk, where an exception would turn a finished
  * run into a crashed one.
+ *
+ * The work and its owner travel with the announcement. Without them a follower
+ * could only tell "something ended in this directory", which is exactly the
+ * question two works in one checkout cannot answer: a standalone task woke up on
+ * the epic's finished job and read its result as its own.
  */
 export function recordFleetEvent(job = {}, { status = job.status, at = nowIso() } = {}) {
   if (!job.id || !ANNOUNCED_STATUSES.has(String(status))) {
@@ -98,6 +103,9 @@ export function recordFleetEvent(job = {}, { status = job.status, at = nowIso() 
     elapsed: job.elapsed ?? null,
     workspaceRoot: job.workspaceRoot ?? null,
     runRoot: job.runRoot ?? null,
+    workId: job.workId ?? null,
+    workOwner: job.workOwner ?? null,
+    session: job.claudeSessionId ?? null,
     summary: clip(job.summary)
   };
   try {
@@ -156,6 +164,10 @@ export function formatFleetEvent(event = {}) {
     event.elapsed ? `elapsed: ${event.elapsed}` : null,
     event.preset ? `preset: ${event.preset}` : null,
     event.model ? `model: ${event.model}` : null,
+    // The work a run belongs to, short. Without it two works in one checkout
+    // produce indistinguishable lines, which is what made a follower act on the
+    // neighbour's ending.
+    event.workId ? `work: ${event.workId}` : null,
     where ? `cwd: ${where}` : null,
     event.title ? `«${event.title}»` : null
   ].filter(Boolean);
@@ -165,6 +177,26 @@ export function formatFleetEvent(event = {}) {
 /** Key identifying one announcement, so the same ending is not reported twice. */
 export function eventKey(event = {}) {
   return `${event.id}:${event.status}`;
+}
+
+/**
+ * Does this ending belong to the work (and owner) the caller is watching?
+ *
+ * A duplicate of an event already handled is not a reason to act again, and an
+ * event of another work is not a reason to act at all: the notification only
+ * wakes a handler, which then reads status and result by the job id it holds.
+ */
+export function belongsToWork(event = {}, { workId = null, owner = null, session = null } = {}) {
+  if (workId && event.workId !== workId) {
+    return false;
+  }
+  if (owner && event.workOwner !== owner) {
+    return false;
+  }
+  if (session && event.session !== session) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -194,6 +226,9 @@ export function orphanEvents(jobs = [], seen = new Set()) {
       elapsed: job.elapsed ?? null,
       workspaceRoot: job.workspaceRoot ?? null,
       runRoot: job.runRoot ?? null,
+      workId: job.workId ?? null,
+      workOwner: job.workOwner ?? null,
+      session: job.claudeSessionId ?? null,
       summary: clip(job.summary)
     };
     if (seen.has(eventKey(event))) {

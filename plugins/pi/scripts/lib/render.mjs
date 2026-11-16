@@ -1199,3 +1199,155 @@ export function renderSessionsReport(sessions, { workspace = null, ttlMs, global
         "or start a fresh run."
   ]);
 }
+
+/**
+ * What this session's work is, in one screen.
+ *
+ * Printed by `work show`, which is the command an operator reaches for when a
+ * run did something surprising — so the report answers the three questions that
+ * explain it: which work, taken from where (environment or binding), and owned by
+ * whom. "Where does the work come from" is the part that used to be unanswerable
+ * and cost hours of guessing at workspace heuristics.
+ */
+export function renderWorkReport({ context, binding, jobs = [], paths = null }) {
+  const lines = [context.work ? `# pi work — ${context.work.workId}` : "# pi work — not bound", ""];
+
+  if (context.problem) {
+    lines.push(`Refusing to guess: ${context.problem}.`, "");
+  }
+  if (!context.work) {
+    lines.push(
+      "This session is bound to no work, so commands that need one (wait, result, cancel, last-session " +
+        "continuation) will refuse instead of picking a neighbouring work's run.",
+      "",
+      "Start one with `work create --title \"…\"`, or adopt an existing one with `work bind <work-id>`."
+    );
+    return joinLines(lines);
+  }
+
+  const work = context.work;
+  lines.push(
+    `- Kind: ${work.kind}`,
+    `- Root: ${work.root ?? "—"}`,
+    `- Source: ${context.source === "env" ? "environment (PI_COMPANION_WORK_ID)" : "session binding"}`,
+    `- Lifecycle: ${work.lifecycle}`
+  );
+  lines.push(
+    `- Owner: ${
+      work.owner
+        ? `${work.owner.harness}:${work.owner.session} (pid ${work.owner.pid ?? "—"}, ${
+            work.ownerIsLive ? "live" : "not live"
+          })`
+        : "unclaimed"
+    }`
+  );
+  if (binding && binding.workId === work.workId) {
+    lines.push(`- Bound session: ${binding.harness}:${binding.session}`);
+  }
+
+  if (work.repos?.length) {
+    lines.push("", "## Trees");
+    for (const entry of work.repos) {
+      lines.push(
+        `- ${entry.worktree ?? entry.repo}${entry.branch ? ` on \`${entry.branch}\`` : ""}` +
+          `${entry.base ? ` from ${String(entry.base).slice(0, 8)}` : ""}` +
+          `${entry.isolated ? "" : " (planned, not created)"}`
+      );
+    }
+  }
+
+  lines.push("", "## Runs");
+  if (!jobs.length) {
+    lines.push("No runs registered to this work yet.");
+  } else {
+    for (const job of jobs) {
+      lines.push(jobLine(job));
+      if (job.title) {
+        lines.push(`  - Task: ${job.title}`);
+      }
+    }
+  }
+
+  if (paths) {
+    lines.push("", `Store: ${paths.root}`);
+  }
+  return joinLines(lines);
+}
+
+/** Every work the store knows about, newest activity first. */
+export function renderWorkList(works = []) {
+  const lines = ["# pi works", ""];
+  if (!works.length) {
+    lines.push("No works recorded yet.");
+    return joinLines(lines);
+  }
+  for (const work of works) {
+    const owner = work.owner ? `${work.owner.harness}:${work.owner.session}` : "unclaimed";
+    lines.push(
+      `- \`${work.workId}\` · ${work.kind} · ${work.jobs.length} run(s) · ${owner} · ${work.root ?? "—"}`
+    );
+  }
+  return joinLines(lines);
+}
+
+/**
+ * The answer to `work create` / `work bind`.
+ *
+ * Says plainly whether the work was new: a `create` that silently adopted an
+ * existing record is how two tasks end up as one.
+ */
+export function renderWorkCreated({ work, created, repos = [] }) {
+  const lines = [created ? `# work created — ${work.workId}` : `# work already existed — ${work.workId}`, ""];
+  lines.push(
+    `- Kind: ${work.kind}`,
+    `- Root: ${work.root ?? "—"}`,
+    "- This session is now bound to it, and owns it."
+  );
+  for (const entry of repos) {
+    lines.push(
+      `- Tree: ${entry.worktree ?? entry.repo}${entry.branch ? ` on \`${entry.branch}\`` : ""}` +
+        `${entry.base ? ` from ${String(entry.base).slice(0, 8)}` : ""}${entry.isolated ? "" : " (planned)"}`
+    );
+  }
+  lines.push("", "Runs started from here are stamped with this work and listed by `work show`.");
+  return joinLines(lines);
+}
+
+/** The answer to `work resume`: what was picked back up, and what is still live. */
+export function renderWorkResumed({ work, owner = null, jobs = [] }) {
+  const lines = [`# work resumed — ${work.workId}`, ""];
+  lines.push(
+    `- Root: ${work.root ?? "—"}`,
+    `- Ownership taken by ${owner ? `${owner.harness}:${owner.session}` : "this session"} (pid ${owner?.pid ?? "—"})`,
+    `- Runs on record: ${jobs.length}`
+  );
+  const live = jobs.filter((job) => ["running", "pending"].includes(job.status));
+  if (live.length) {
+    lines.push("", "Still live from an earlier session:");
+    for (const job of live) {
+      lines.push(jobLine(job));
+    }
+    lines.push("", "Read one with `result <job-id>`; wait for one with `wait <job-id>`.");
+  } else {
+    lines.push("", `Read the last answer with \`result\`.`);
+  }
+  return joinLines(lines);
+}
+
+/** The answer to `work isolate`: which trees exist now, and from which base. */
+export function renderWorkIsolated({ work, repos = [] }) {
+  const lines = [`# work isolated — ${work.workId}`, ""];
+  if (!repos.length) {
+    lines.push("This work records no repositories, so there is nothing to isolate.");
+    return joinLines(lines);
+  }
+  for (const entry of repos) {
+    lines.push(
+      `- ${entry.worktree ?? entry.repo}${entry.branch ? ` on \`${entry.branch}\`` : ""}` +
+        `${entry.head ? ` at ${String(entry.head).slice(0, 8)}` : ""}` +
+        `${entry.isolated ? "" : " (not created)"}`
+    );
+  }
+  lines.push("", "The shared checkout keeps its own branch and uncommitted files.");
+  return joinLines(lines);
+}

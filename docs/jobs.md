@@ -38,7 +38,21 @@ For a notification instead of a wait, give the run a hook:
 
 The command runs on the host when the job reaches a terminal state — including a failed one, since "it finished" is the moment worth announcing — with `PI_JOB_ID`, `PI_JOB_KIND`, `PI_JOB_STATUS`, `PI_JOB_TITLE`, `PI_JOB_WORKSPACE`, `PI_JOB_RUN_ROOT`, `PI_JOB_MODEL`, `PI_JOB_SUMMARY`, `PI_JOB_ELAPSED` and `PI_JOB_LOG` in its environment. It gets ten seconds and is then killed; a hook that fails is a line in the job log and nothing more. It may only come from your own config or the flag — a project config naming `onFinish` has it stripped, because a sandboxed agent can write that file through the mounted workspace.
 
-`events` is the machine-readable version of the same announcement: one line per finished run across every workspace, for a supervisor that watches a fleet rather than a job (`events --follow`, `events --tail 20`).
+`events` is the machine-readable version of the same announcement: one line per finished run across every workspace, for a supervisor that watches a fleet rather than a job (`events --follow`, `events --tail 20`). `events --follow --work` narrows the same stream to the work this session is bound to — a channel that only carries your own endings.
+
+## Whose job is it
+
+A run is registered to a *work*, not to a directory: two tasks can share one checkout, and the neighbour's finished run must never become your answer. The session binding is created by `work create` and read by everything else:
+
+```bash
+/pi:work show                                  # what this session leads, its trees, its runs
+/pi:work create --kind work --root <dir> --repo <repo> --isolate
+/pi:work resume <work-id>                      # pick a work back up in a new session
+/pi:work check --cwd <dir>                     # is this directory, and this branch, mine?
+/pi:work release
+```
+
+`result` and `wait` without a job id resolve inside that binding only; a run started with no work bound says so instead of being adopted by the next session, and a record without `workId` stays readable by explicit id but is never assigned heuristically. `--isolate` creates the tree from the BASE recorded at creation, so a tree made later still starts where the work started; `work check` refuses a directory that is not one of the work's trees, and names both paths.
 
 ## Watching and steering
 

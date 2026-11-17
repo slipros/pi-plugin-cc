@@ -74,7 +74,11 @@ export function agentsHome(env = process.env) {
 }
 
 export function workPaths(env = process.env) {
-  const root = path.join(agentsHome(env), "work-context");
+  // `WORK_CONTEXT_DIR` comes first, and deliberately: it is the rung the Claude
+  // Code side, the gates and every test fixture use to point the store somewhere
+  // disposable. Without it a `pia` run under a fixture writes into the owner's
+  // real records — the one thing a test must never do.
+  const root = env.WORK_CONTEXT_DIR || path.join(agentsHome(env), "work-context");
   return {
     root,
     works: path.join(root, "works"),
@@ -98,7 +102,7 @@ export function workIdFor({ kind, root }) {
     (path.basename(canonical) || "work")
       .toLowerCase()
       .replace(/[^a-z0-9._-]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "work";
+      .replace(/^[-.]+|[-.]+$/g, "") || "work";
   return `${kind === KIND_EPIC ? "epic" : "work"}-${slug}-${hash}`;
 }
 
@@ -224,7 +228,13 @@ export function mutateWork(workId, mutate, env = process.env) {
   ensureDirs(env);
   const lock = path.join(workPaths(env).locks, `${String(workId).replace(/[^A-Za-z0-9._-]/g, "_")}.lock`);
   let result = null;
-  withStateLock(lock, () => {
+  withStateLock(lock, (held) => {
+    // No lock, no mutation: `withStateLock` reports a holder it could not
+    // outlast, and running the section anyway is what let two `claim`s both see
+    // "no owner" and both write themselves in.
+    if (!held) {
+      return;
+    }
     const current = loadWork(workId, env);
     if (!current) {
       throw new WorkContextError(`No work record "${workId}".`, { code: "unknown" });
@@ -437,13 +447,26 @@ function processAlive(pid) {
  * owner — pids get reused — but wrongly evicting a live supervisor is far worse
  * than asking a stale one for an explicit `--force`.
  */
-export function ownerIsLive(work) {
+export function ownerIsLive(work, env = process.env) {
   const owner = work?.owner;
   if (!owner) {
     return false;
   }
   if (processAlive(owner.pid)) {
     return true;
+  }
+  // The pid of a `pia` command exits immediately, so liveness cannot rest on it
+  // alone: an owner whose session is still bound to THIS work is still working,
+  // and a takeover without `--force` is the silent eviction this guards against.
+  if (owner.session) {
+    try {
+      const binding = readBinding({ harness: owner.harness, session: owner.session, env });
+      if (binding?.workId === work.workId) {
+        return true;
+      }
+    } catch {
+      // An unreadable binding answers nothing; the heartbeat decides.
+    }
   }
   const beat = Date.parse(owner.heartbeatAt ?? "");
   if (Number.isNaN(beat)) {
@@ -469,7 +492,7 @@ export function claimWork({ workId, harness = "pi", session, pid = process.pid, 
     (record) => {
       const owner = record.owner;
       const sameSession = owner && owner.harness === harness && owner.session === session;
-      if (owner && !sameSession && !force && ownerIsLive({ ...record, owner })) {
+      if (owner && !sameSession && !force && ownerIsLive({ ...record, owner }, env)) {
         outcome.conflict = owner;
         return record;
       }
@@ -511,19 +534,30 @@ export function heartbeatWork({ workId, harness = "pi", session, pid = process.p
 
 export function releaseWork({ workId, harness = "pi", session, force = false } = {}, env = process.env) {
   const released = { value: false, conflict: null };
-  mutateWork(
-    workId,
-    (record) => {
-      const owner = record.owner;
-      if (owner && !force && (owner.harness !== harness || owner.session !== session)) {
-        released.conflict = owner;
-        return record;
-      }
-      released.value = true;
-      return { ...record, owner: null, lifecycle: record.lifecycle === "done" ? "done" : "released" };
-    },
-    env
-  );
+  try {
+    mutateWork(
+      workId,
+      (record) => {
+        const owner = record.owner;
+        if (owner && !force && (owner.harness !== harness || owner.session !== session)) {
+          released.conflict = owner;
+          return record;
+        }
+        released.value = true;
+        return { ...record, owner: null, lifecycle: record.lifecycle === "done" ? "done" : "released" };
+      },
+      env
+    );
+  } catch (error) {
+    // A lock we never got, or a live owner who refused, must not cost this
+    // session its binding; a record that no longer exists must, or the session
+    // stays pointed at an id nothing can resolve.
+    if (error?.code === "locked") {
+      throw error;
+    }
+    unbindWork({ harness, session, env });
+    throw error;
+  }
   if (released.conflict) {
     throw new WorkContextError(
       `Work "${workId}" is owned by ${released.conflict.harness}:${released.conflict.session}; ` +

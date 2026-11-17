@@ -246,8 +246,13 @@ export function buildStatusSnapshot(
   workspaceRoot,
   { jobId = null, all = false, global: everywhere = false, status = null, preset = null, model = null, workId = null } = {}
 ) {
+  // `--work` фильтрует по работе, а работа — это индекс, а не каталог: запуск,
+  // ушедший в дерево задачи, лежал в другом бакете, и `status --work` печатал
+  // пусто при живом прогоне.
   const source = everywhere ? listJobsEverywhere() : listJobs(workspaceRoot);
-  const jobs = sortJobsNewestFirst(source).map(enrichJob);
+  const jobs = workId && !jobId && !everywhere
+    ? jobsOfWork(workspaceRoot, { workId })
+    : sortJobsNewestFirst(source).map(enrichJob);
 
   if (jobId) {
     const { job, elsewhere } = everywhere
@@ -299,6 +304,15 @@ export function resolveResultJob(workspaceRoot, jobId = null, { env = process.en
     const { job, elsewhere } = matchJobAnywhere(jobs, jobId);
     if (!job) {
       throw new Error(`No pi job matches "${jobId}".`);
+    }
+    // Запись без `workId` — законное наследство и читается по явному id. Запись
+    // ЧУЖОЙ работы — нет: иначе ответ одной задачи выдавался за ответ другой.
+    const current = activeContext({ env, workspaceRoot });
+    if (job.workId && current.work && job.workId !== current.work.workId) {
+      throw new Error(
+        `Job ${job.id} belongs to work ${job.workId}, not to ${current.work.workId}. ` +
+          "A run of another work is not this work's answer."
+      );
     }
     // The stored record sits in ITS OWN bucket: reading it from the caller's
     // workspace would silently return null for a job found elsewhere.

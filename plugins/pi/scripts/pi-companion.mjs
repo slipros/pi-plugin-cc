@@ -3025,10 +3025,21 @@ async function commandRerun(argv, workspaceRoot) {
  */
 async function commandWork(argv, workspaceRoot) {
   const [subcommand = "show", ...rest] = argv;
-  const { flags, positional } = parseArgs(rest, {
+  const { flags, positional, unknown } = parseArgs(rest, {
     booleans: ["json", "force", "isolate"],
-    strings: ["root", "kind", "title", "spec", "repo", "worktree", "branch", "session", "harness", "work-id"]
+    // `cwd` — не украшение: без него `work check --cwd <чужой каталог>` молча
+    // проверял workspaceRoot и печатал OK для каталога, которого никто не
+    // смотрел. `repo` собирается массивом: их у эпика столько, сколько
+    // затронутых репозиториев.
+    strings: ["root", "kind", "title", "spec", "worktree", "branch", "session", "harness", "work-id", "cwd"],
+    collect: ["repo"]
   });
+  if (unknown.length) {
+    throw new Error(
+      `Unknown option for \`work ${subcommand}\`: ${unknown.join(" ")}. ` +
+        "A silently ignored flag turns a check into a false green."
+    );
+  }
 
   const harness = flags.harness ?? process.env[HARNESS_ENV] ?? "pi";
   const session = flags.session ?? process.env[OWNER_SESSION_ENV] ?? null;
@@ -3061,12 +3072,17 @@ function requireWorkSession(session, action) {
   return session;
 }
 
-function workShow({ context, workspaceRoot, json, flags }) {
+function workShow({ workspaceRoot, json, flags, harness, session }) {
   const active = activeContext({ workspaceRoot });
-  const binding = readBinding({ harness: context.harness, session: context.session });
+  const binding = readBinding({ harness, session });
   const jobs = active.work ? jobsOfWork(workspaceRoot, active.work) : [];
   return output(
-    renderWorkReport({ context: active, binding, jobs, paths: workPaths() }),
+    renderWorkReport({
+      context: { ...active, ownerLive: active.work ? ownerIsLive(active.work) : false },
+      binding,
+      jobs,
+      paths: workPaths()
+    }),
     { context: active, binding, jobs: jobs.map((job) => ({ id: job.id, status: job.status, title: job.title })) },
     json || Boolean(flags.json)
   );
@@ -3087,17 +3103,26 @@ function workCreate({ flags, workspaceRoot, harness, session, json }) {
   const root = path.resolve(
     flags.root ?? path.join(workspaceRoot, "workspace", "docs", kind === "epic" ? "epics" : "work", slug)
   );
-  const repos = flags.repo ? [].concat(flags.repo) : [];
-  // The tree is either built now or only planned: a work that turns out to be
-  // read-only should not leave empty worktrees behind.
-  const prepared = repos.map((repo) =>
-    prepareRepoTree({
-      repo,
-      worktree: flags.worktree ?? defaultWorktreePath({ repo, workId: workIdFor({ kind, root }) }),
-      branch: flags.branch ?? `work/${slug}`,
-      isolate: Boolean(flags.isolate)
-    })
-  );
+  // Две отдельные задачи из одного checkout не должны становиться одной работой:
+  // id выводится из корня, а корень по умолчанию один и тот же. Без явного
+  // --title/--root второй `create` угадал бы не то, что просили.
+  if (!flags.root && !flags.title && fs.existsSync(path.join(root, "WORK.md"))) {
+    throw new Error(
+      `A work already lives at ${root}. Two tasks in one checkout need their own --title (or --root): ` +
+        "one work id, one branch and one tree for both is exactly the conflation this store removes."
+    );
+  }
+  const repos = [].concat(flags.repo ?? []);
+  // Сначала план, потом запись, потом деревья: сбой на любом шаге не оставляет
+  // деревьев без работы и работы без владельца.
+  const prepared = repos.map((repo) => ({
+    repo: path.resolve(repo),
+    worktree: flags.worktree ?? defaultWorktreePath({ repo, workId: workIdFor({ kind, root }) }),
+    branch: flags.branch ?? `work/${slug}`,
+    base: null,
+    head: null,
+    isolated: Boolean(flags.isolate)
+  }));
 
   const { work, created } = createWork({
     kind,
@@ -3108,12 +3133,18 @@ function workCreate({ flags, workspaceRoot, harness, session, json }) {
     harness,
     session: owner
   });
-  bindWork({ workId: work.workId, harness, session: owner });
+  // Владение — раньше привязки: иначе конфликтующий claim оставлял сессию
+  // привязанной к работе, которой она не владеет.
   claimWork({ workId: work.workId, harness, session: owner, force: Boolean(flags.force) });
-  writeWorkStub(work);
+  bindWork({ workId: work.workId, harness, session: owner });
+  const built = prepared.map((plan) => prepareRepoTree({ ...plan }));
+  const final = built.some((entry) => entry.isolated)
+    ? mutateWork(work.workId, (record) => ({ ...record, repos: built }))
+    : work;
+  writeWorkStub(final);
   return output(
-    renderWorkCreated({ work, created, repos: prepared }),
-    { work, created, repos: prepared },
+    renderWorkCreated({ work: final, created, repos: built }),
+    { work: final, created, repos: built },
     json
   );
 }
@@ -3215,9 +3246,9 @@ function workIsolate({ workspaceRoot, target, json }) {
   return output(renderWorkIsolated({ work: updated, repos }), { work: updated, repos }, json);
 }
 
-function workCheck({ workspaceRoot, positional, json }) {
+function workCheck({ workspaceRoot, positional, json, flags }) {
   const work = requireActive({ workspaceRoot, action: "verify this directory's work" });
-  const cwd = path.resolve(positional[0] ?? workspaceRoot);
+  const cwd = path.resolve(flags.cwd ?? positional[0] ?? workspaceRoot);
   const verdict = verifyPlacement(work, { cwd });
   return output(
     verdict.ok

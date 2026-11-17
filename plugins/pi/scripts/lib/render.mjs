@@ -1236,7 +1236,7 @@ export function renderWorkReport({ context, binding, jobs = [], paths = null }) 
     `- Owner: ${
       work.owner
         ? `${work.owner.harness}:${work.owner.session} (pid ${work.owner.pid ?? "—"}, ${
-            work.ownerIsLive ? "live" : "not live"
+            context.ownerLive ? "live" : "not live"
           })`
         : "unclaimed"
     }`
@@ -1284,7 +1284,7 @@ export function renderWorkList(works = []) {
   for (const work of works) {
     const owner = work.owner ? `${work.owner.harness}:${work.owner.session}` : "unclaimed";
     lines.push(
-      `- \`${work.workId}\` · ${work.kind} · ${work.jobs.length} run(s) · ${owner} · ${work.root ?? "—"}`
+      `- \`${work.workId}\` · ${work.kind} · ${(work.jobIds ?? []).length} run(s) · ${owner} · ${work.root ?? "—"}`
     );
   }
   return joinLines(lines);

@@ -3,12 +3,13 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 
 // The work store defaults to the user's own agents home, and the journal to the
 // user's data directory: both are pointed at throwaway fixtures before anything
 // that writes is imported.
 const FIXTURE = fs.mkdtempSync(path.join(os.tmpdir(), "pi-work-context-"));
+after(() => fs.rmSync(FIXTURE, { recursive: true, force: true }));
 process.env.PI_PLUGIN_DB = path.join(FIXTURE, "jobs.db");
 
 import {
@@ -344,15 +345,16 @@ test("the report says which work, from where, and owned by whom", async () => {
     bindWork({ workId: work.workId, harness: "pi", session: "session-7" });
     claimWork({ workId: work.workId, harness: "pi", session: "session-7", pid: process.pid });
 
+    const active = activeContext({ workspaceRoot, env: process.env });
     const report = renderWorkReport({
-      context: activeContext({ workspaceRoot, env: process.env }),
+      context: { ...active, ownerLive: ownerIsLive(active.work) },
       binding: readBinding({ harness: "pi", session: "session-7" }),
       jobs: [],
       paths: workPaths()
     });
     assert.match(report, new RegExp(work.workId));
     assert.match(report, /Source: session binding/);
-    assert.match(report, /Owner: pi:session-7/);
+    assert.match(report, /Owner: pi:session-7 \(pid \d+, live\)/);
     assert.match(report, /No runs registered/);
   });
 });
@@ -437,4 +439,74 @@ test("a tree on the wrong branch is refused", async () => {
 test("a work without recorded trees does not refuse every directory", () => {
   const verdict = verifyPlacement({ workId: "work-readonly-00000000", repos: [] }, { cwd: FIXTURE });
   assert.equal(verdict.ok, true, "a read-only discussion has no tree to be in");
+});
+
+test("the CLI answers `work show` instead of throwing, and `work list` counts runs", async () => {
+  await withFixture(async ({ root, agentsHome }) => {
+    const cli = path.join(process.cwd(), "plugins", "pi", "scripts", "pi-companion.mjs");
+    const env = { ...process.env, AGENTS_HOME: agentsHome, PI_COMPANION_SESSION_ID: "cli-1" };
+    const workspace = path.join(root, "ws");
+    fs.mkdirSync(workspace, { recursive: true });
+
+    const created = execFileSync(process.execPath, [cli, "work", "create", "--kind", "work", "--title", "cli", "--json"], {
+      cwd: workspace,
+      env,
+      encoding: "utf8"
+    });
+    const work = JSON.parse(created).work;
+
+    const shown = execFileSync(process.execPath, [cli, "work", "show"], { cwd: workspace, env, encoding: "utf8" });
+    assert.match(shown, new RegExp(work.workId));
+    assert.match(shown, /Kind: work/);
+
+    registerJob({ workId: work.workId, jobId: "pi-cli-1" }, env);
+    upsertJob(workspace, { id: "pi-cli-1", status: "completed", workspaceRoot: workspace });
+    const listed = execFileSync(process.execPath, [cli, "work", "list"], { cwd: workspace, env, encoding: "utf8" });
+    assert.match(listed, /1 run\(s\)/);
+  });
+});
+
+test("`work check --cwd` checks the directory it was given, not the workspace", async () => {
+  await withFixture(async ({ root, agentsHome }) => {
+    const cli = path.join(process.cwd(), "plugins", "pi", "scripts", "pi-companion.mjs");
+    const env = { ...process.env, AGENTS_HOME: agentsHome, PI_COMPANION_SESSION_ID: "cli-2" };
+    const workspace = path.join(root, "ws");
+    const repo = initRepo(path.join(root, "repo"));
+    fs.mkdirSync(workspace, { recursive: true });
+
+    const created = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cli, "work", "create", "--kind", "work", "--title", "t", "--repo", repo, "--isolate", "--json"],
+        { cwd: workspace, env, encoding: "utf8" }
+      )
+    );
+    const worktree = created.work.repos[0].worktree;
+    const own = execFileSync(
+      process.execPath,
+      [cli, "work", "check", "--cwd", worktree],
+      { cwd: workspace, env, encoding: "utf8" }
+    );
+    assert.match(own, /^OK · /);
+    const foreign = execFileSync(
+      process.execPath,
+      [cli, "work", "check", "--cwd", repo],
+      { cwd: workspace, env, encoding: "utf8" }
+    );
+    assert.match(foreign, /^REFUSED · /);
+  });
+});
+
+test("a second `create` in one checkout refuses to merge two tasks into one work", async () => {
+  await withFixture(async ({ root, agentsHome }) => {
+    const cli = path.join(process.cwd(), "plugins", "pi", "scripts", "pi-companion.mjs");
+    const env = { ...process.env, AGENTS_HOME: agentsHome, PI_COMPANION_SESSION_ID: "cli-3" };
+    const workspace = path.join(root, "ws");
+    fs.mkdirSync(workspace, { recursive: true });
+    execFileSync(process.execPath, [cli, "work", "create", "--kind", "work", "--json"], { cwd: workspace, env, encoding: "utf8" });
+    assert.throws(
+      () => execFileSync(process.execPath, [cli, "work", "create", "--kind", "work", "--json"], { cwd: workspace, env, encoding: "utf8", stdio: "pipe" }),
+      /needs? their own --title|A work already lives at/
+    );
+  });
 });

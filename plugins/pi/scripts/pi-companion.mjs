@@ -411,6 +411,8 @@ const KNOWN_FLAGS = new Set([
   "branch",
   "force",
   "isolate",
+  "clean",
+  "mr",
   "harness"
 ]);
 
@@ -466,6 +468,7 @@ function usage() {
     `  ${self} work [show|list|create|bind|resume|release|isolate|check] [args] [--json]`,
     "                            [--root <dir>] [--kind work|epic] [--title <t>] [--spec <path>]",
     "                            [--repo <path>...] [--isolate] [--branch <name>] [--session <id>]",
+    "                            work release [<work-id>] [--clean --mr <url>] — remove clean, pushed trees after MR",
     "",
     "Run flags:",
     "  --model <id>            model id or pattern (provider/model[:thinking])",
@@ -2010,12 +2013,17 @@ async function commandReview(argv, workspaceRoot) {
 async function commandStatus(argv, workspaceRoot) {
   const { flags, positional } = parseArgs(argv, {
     booleans: ["json", "all", "global", "running", "work"],
-    strings: ["status", "preset", "model", "work-id"]
+    strings: ["status", "preset", "model", "work-id", "harness", "session"]
   });
   // `--work` is the bound work, `--work-id` any named one. Either way the list
   // is filtered by the work a run was registered to, not by its directory.
   const workId = flags.work
-    ? requireActive({ workspaceRoot, action: "filter the job list by work" }).workId
+    ? requireActive({
+        workspaceRoot,
+        harness: flags.harness ?? null,
+        session: flags.session ?? null,
+        action: "filter the job list by work"
+      }).workId
     : flags["work-id"] ?? null;
   const snapshot = buildStatusSnapshot(workspaceRoot, {
     jobId: positional[0] ?? null,
@@ -3026,12 +3034,12 @@ async function commandRerun(argv, workspaceRoot) {
 async function commandWork(argv, workspaceRoot) {
   const [subcommand = "show", ...rest] = argv;
   const { flags, positional, unknown } = parseArgs(rest, {
-    booleans: ["json", "force", "isolate"],
+    booleans: ["json", "force", "isolate", "clean"],
     // `cwd` — не украшение: без него `work check --cwd <чужой каталог>` молча
     // проверял workspaceRoot и печатал OK для каталога, которого никто не
     // смотрел. `repo` собирается массивом: их у эпика столько, сколько
     // затронутых репозиториев.
-    strings: ["root", "kind", "title", "spec", "worktree", "branch", "session", "harness", "work-id", "cwd"],
+    strings: ["root", "kind", "title", "spec", "worktree", "branch", "session", "harness", "work-id", "cwd", "mr"],
     collect: ["repo"]
   });
   if (unknown.length) {
@@ -3073,7 +3081,7 @@ function requireWorkSession(session, action) {
 }
 
 function workShow({ workspaceRoot, json, flags, harness, session }) {
-  const active = activeContext({ workspaceRoot });
+  const active = activeContext({ workspaceRoot, harness, session });
   const binding = readBinding({ harness, session });
   const jobs = active.work ? jobsOfWork(workspaceRoot, active.work) : [];
   return output(
@@ -3117,7 +3125,7 @@ function workCreate({ flags, workspaceRoot, harness, session, json }) {
   // деревьев без работы и работы без владельца.
   const prepared = repos.map((repo) => ({
     repo: path.resolve(repo),
-    worktree: flags.worktree ?? defaultWorktreePath({ repo, workId: workIdFor({ kind, root }) }),
+    worktree: flags.worktree ?? defaultWorktreePath({ repo, workId: workIdFor({ kind, root }), workspaceRoot }),
     branch: flags.branch ?? `work/${slug}`,
     base: null,
     head: null,
@@ -3131,13 +3139,14 @@ function workCreate({ flags, workspaceRoot, harness, session, json }) {
     spec: flags.spec ?? null,
     repos: prepared,
     harness,
-    session: owner
+    session: owner,
+    workspaceRoot
   });
   // Владение — раньше привязки: иначе конфликтующий claim оставлял сессию
   // привязанной к работе, которой она не владеет.
   claimWork({ workId: work.workId, harness, session: owner, force: Boolean(flags.force) });
   bindWork({ workId: work.workId, harness, session: owner });
-  const built = prepared.map((plan) => prepareRepoTree({ ...plan }));
+  const built = prepared.map((plan) => prepareRepoTree({ ...plan, isolate: plan.isolated }));
   const final = built.some((entry) => entry.isolated)
     ? mutateWork(work.workId, (record) => ({ ...record, repos: built }))
     : work;
@@ -3184,7 +3193,7 @@ function workBind({ context, flags, harness, session, target, json }) {
  */
 function workResume({ workspaceRoot, harness, session, target, flags, json }) {
   const owner = requireWorkSession(session, "resume a work");
-  const workId = target ?? activeContext({ workspaceRoot }).work?.workId;
+  const workId = target ?? activeContext({ workspaceRoot, harness, session }).work?.workId;
   if (!workId) {
     throw new Error("work resume needs the work id of the work being picked up.");
   }
@@ -3201,11 +3210,19 @@ function workResume({ workspaceRoot, harness, session, target, flags, json }) {
 
 function workRelease({ workspaceRoot, harness, session, target, flags, json }) {
   const owner = requireWorkSession(session, "release a work");
-  const workId = target ?? activeContext({ workspaceRoot }).work?.workId;
+  const workId = target ?? activeContext({ workspaceRoot, harness, session }).work?.workId;
   if (!workId) {
     throw new Error("work release needs the work id to release.");
   }
-  const released = releaseWork({ workId, harness, session: owner, force: Boolean(flags.force) });
+  const released = releaseWork({
+    workId,
+    harness,
+    session: owner,
+    force: Boolean(flags.force),
+    clean: Boolean(flags.clean),
+    mr: flags.mr ?? null,
+    jobs: listJobsEverywhere()
+  });
   return output(
     released ? `Released ${workId} and cleared this session's binding.\n` : `Nothing to release on ${workId}.\n`,
     { released, workId },
@@ -3228,7 +3245,7 @@ function workIsolate({ workspaceRoot, target, json }) {
     }
     const plan = planWorktree({
       repo: entry.repo,
-      worktree: entry.worktree ?? defaultWorktreePath({ repo: entry.repo, workId: work.workId }),
+      worktree: entry.worktree ?? defaultWorktreePath({ repo: entry.repo, workId: work.workId, workspaceRoot }),
       branch: entry.branch ?? `work/${work.workId}`,
       base: entry.base ?? "HEAD"
     });
@@ -3246,9 +3263,22 @@ function workIsolate({ workspaceRoot, target, json }) {
   return output(renderWorkIsolated({ work: updated, repos }), { work: updated, repos }, json);
 }
 
-function workCheck({ workspaceRoot, positional, json, flags }) {
-  const work = requireActive({ workspaceRoot, action: "verify this directory's work" });
+function workCheck({ workspaceRoot, positional, json, flags, harness, session }) {
+  const work = requireActive({ workspaceRoot, harness, session, action: "verify this directory's work" });
   const cwd = path.resolve(flags.cwd ?? positional[0] ?? workspaceRoot);
+  // Работа без записанных деревьев (read-only или созданная без --repo) ничего не
+  // ограничивает, и «OK» для любого каталога было бы ложным зелёным — ровно тем,
+  // что гейт размещения должен ловить. Отвечаем «нечего проверять» и ненулевым кодом.
+  if (!work.repos?.length) {
+    const verdict = { ok: false, reason: "работа не записала ни одного дерева", cwd, trees: 0 };
+    process.exitCode = 2;
+    return output(
+      `NOT VERIFIED · у работы ${work.workId} нет записанных деревьев, поэтому ${cwd} подтвердить нечем.\n` +
+        "Для работы с записью в репозиторий заведите дерево: `work create --repo <путь> --isolate`.\n",
+      { ...verdict, workId: work.workId },
+      json
+    );
+  }
   const verdict = verifyPlacement(work, { cwd });
   return output(
     verdict.ok

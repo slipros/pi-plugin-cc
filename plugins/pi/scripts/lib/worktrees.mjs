@@ -253,9 +253,64 @@ export function verifyPlacement(work, { cwd, branch = null } = {}) {
   return { ok: true, reason: null, here, matched };
 }
 
-/** Default location for a task tree: a sibling `worktrees/` directory, as the owner keeps them. */
-export function defaultWorktreePath({ repo, workId }) {
-  const top = inspectRepo(repo);
-  const parent = path.dirname(top.isRepo ? top.path : path.resolve(repo));
-  return path.join(parent, "worktrees", String(workId));
+/** Default location: hidden `<workspaceRoot>/.worktrees/<workId>`, never a sibling of the project. */
+export function defaultWorktreePath({ repo, workId, workspaceRoot = null }) {
+  const root = workspaceRoot || process.env.WORK_CONTEXT_WORKSPACE_ROOT || process.cwd();
+  return path.join(path.resolve(root), ".worktrees", String(workId));
+}
+
+function validMr(mr) {
+  const value = String(mr ?? "").trim();
+  if (!/^https?:\/\/\S+$/.test(value)) {
+    throw new Error("--clean requires --mr <http(s) URL> for the already created merge request.");
+  }
+  return value;
+}
+
+function checkCleanTree(entry) {
+  const repo = entry.repo ? path.resolve(entry.repo) : "";
+  const tree = entry.worktree ? path.resolve(entry.worktree) : "";
+  if (!repo || !tree || tree === repo || !fs.existsSync(tree)) {
+    throw new Error(`Worktree is missing or is the shared checkout: ${tree || "<empty>"}.`);
+  }
+  const top = gitOut(tree, ["rev-parse", "--show-toplevel"]);
+  if (!top || (realpathOrNull(top) ?? path.resolve(top)) !== (realpathOrNull(tree) ?? tree)) {
+    throw new Error(`${tree} is not a separate git worktree; refusing to remove it.`);
+  }
+  const branch = gitOut(tree, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (entry.branch && branch !== entry.branch) {
+    throw new Error(`${tree} is on branch ${branch}, but the work record assigns ${entry.branch}.`);
+  }
+  const status = git(tree, ["status", "--porcelain=v1", "--untracked-files=all"]);
+  if (status.status !== 0 || status.stdout.trim()) {
+    throw new Error(`${tree} has uncommitted or untracked files; commit or stash them before cleanup.`);
+  }
+  const upstream = gitOut(tree, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
+  if (upstream) {
+    const ahead = gitOut(tree, ["rev-list", "--count", `${upstream}..HEAD`]);
+    if (ahead !== "0") {
+      throw new Error(`${tree} has ${ahead} unpushed commit(s) relative to ${upstream}.`);
+    }
+  } else if (!gitOut(tree, ["branch", "-r", "--contains", "HEAD"])) {
+    throw new Error(`${tree} has no upstream or remote branch containing HEAD; push it and create the MR first.`);
+  }
+  return { repo, worktree: tree, branch };
+}
+
+/** Validate every tree before removing any of them; never delete a dirty or unpublished tree. */
+export function cleanupWorktrees(work, { mr = null, jobs = [] } = {}) {
+  const mergeRequest = validMr(mr);
+  const active = jobs.filter((job) => job?.workId === work.workId && ["pending", "running"].includes(job.status));
+  if (active.length) {
+    throw new Error(`Work ${work.workId} still has active run(s): ${active.map((job) => job.id).join(", ")}.`);
+  }
+  const entries = (work.repos ?? []).filter((entry) => entry.isolated && entry.worktree);
+  const checked = entries.map(checkCleanTree);
+  for (const entry of checked) {
+    const removed = git(entry.repo, ["worktree", "remove", entry.worktree]);
+    if (removed.status !== 0) {
+      throw new Error(`Could not remove ${entry.worktree}: ${(removed.stderr || removed.stdout).trim()}`);
+    }
+  }
+  return checked.map((entry) => ({ ...entry, mergeRequest }));
 }

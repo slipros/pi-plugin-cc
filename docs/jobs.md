@@ -49,10 +49,11 @@ A run is registered to a *work*, not to a directory: two tasks can share one che
 /pi:work create --kind work --root <dir> --repo <repo> --isolate
 /pi:work resume <work-id>                      # pick a work back up in a new session
 /pi:work check --cwd <dir>                     # is this directory, and this branch, mine?
-/pi:work release
+/pi:work release                             # detach; keep trees and runs
+/pi:work release --clean --mr <url>          # after commit, push and MR: verify, then remove trees
 ```
 
-`result` and `wait` without a job id resolve inside that binding only; a run started with no work bound says so instead of being adopted by the next session, and a record without `workId` stays readable by explicit id but is never assigned heuristically. `--isolate` creates the tree from the BASE recorded at creation, so a tree made later still starts where the work started; `work check` refuses a directory that is not one of the work's trees, and names both paths.
+`result` and `wait` without a job id resolve inside that binding only; a run started with no work bound says so instead of being adopted by the next session, and a record without `workId` stays readable by explicit id but is never assigned heuristically. `--isolate` creates the tree from the BASE recorded at creation, so a tree made later still starts where the work started; new trees live under `<workspaceRoot>/.worktrees/<workId>`. `work check` refuses a directory that is not one of the work's trees, and names both paths. Cleanup is explicit after the MR exists: `--clean --mr <url>` refuses dirty trees, unpushed commits and active runs, then removes the trees and stores the MR URL in the work record.
 
 ## Watching and steering
 

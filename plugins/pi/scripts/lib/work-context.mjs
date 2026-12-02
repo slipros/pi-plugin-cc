@@ -5,6 +5,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { nowIso, withStateLock, writeFileAtomic } from "./state.mjs";
+import { cleanupWorktrees } from "./worktrees.mjs";
 
 /**
  * What the work is, as opposed to where the shell happens to be.
@@ -140,6 +141,34 @@ export function bindingPath({ harness, session, env = process.env }) {
   return path.join(workPaths(env).sessions, `${String(harness || "pi").replace(/[^A-Za-z0-9._-]/g, "_")}-${safe}`);
 }
 
+/**
+ * Где лежит привязка этой сессии — независимо от того, кто её записал.
+ *
+ * Файл назван `<харнесс>-<сессия>`, и харнесс в этом имени — метка автора
+ * записи, а не условие чтения: сессия, начатая в Claude Code и заведённая
+ * через `pia work create`, лежит как `pi-<id>`, а гейты ищут `claude-<id>` —
+ * и весь контекст молча выключался. Идентификатор сессии уникален, поэтому
+ * точное имя пробуется первым, а дальше ищется любая привязка с этой сессией.
+ */
+export function bindingFileFor({ harness, session, env = process.env } = {}) {
+  if (!session) {
+    return null;
+  }
+  const exact = bindingPath({ harness, session, env });
+  if (fs.existsSync(exact)) {
+    return exact;
+  }
+  const safe = String(session).replace(/[^A-Za-z0-9._-]/g, "_") || "nosession";
+  let names;
+  try {
+    names = fs.readdirSync(workPaths(env).sessions);
+  } catch {
+    return null;
+  }
+  const match = names.filter((name) => name.endsWith(`-${safe}`)).sort()[0];
+  return match ? path.join(workPaths(env).sessions, match) : null;
+}
+
 export function workFile(workId, env = process.env) {
   return path.join(workPaths(env).works, `${String(workId).replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
 }
@@ -186,6 +215,8 @@ function normalize(record) {
     workId: record.workId,
     kind: record.kind === KIND_EPIC ? KIND_EPIC : KIND_WORK,
     root: record.root ?? null,
+    workspaceRoot: record.workspaceRoot ?? null,
+    mergeRequest: record.mergeRequest ?? null,
     spec: record.spec ?? null,
     title: record.title ?? null,
     createdAt: record.createdAt ?? null,
@@ -258,7 +289,7 @@ export function mutateWork(workId, mutate, env = process.env) {
  * command all land on the same id instead of splitting the job history.
  */
 export function createWork(
-  { kind = KIND_WORK, root, title = null, spec = null, repos = [], harness = "pi", session = null } = {},
+  { kind = KIND_WORK, root, title = null, spec = null, repos = [], harness = "pi", session = null, workspaceRoot = null } = {},
   env = process.env
 ) {
   if (!WORK_KINDS.has(kind)) {
@@ -281,6 +312,8 @@ export function createWork(
       workId,
       kind,
       root: absolute,
+      workspaceRoot: path.resolve(workspaceRoot ?? root),
+      mergeRequest: null,
       spec,
       title,
       createdAt: nowIso(),
@@ -322,9 +355,13 @@ export function readBinding({ harness = "pi", session, env = process.env } = {})
   if (!session) {
     return null;
   }
+  const file = bindingFileFor({ harness, session, env });
+  if (!file) {
+    return null;
+  }
   let raw;
   try {
-    raw = fs.readFileSync(bindingPath({ harness, session, env }), "utf8");
+    raw = fs.readFileSync(file, "utf8");
   } catch {
     return null;
   }
@@ -332,15 +369,22 @@ export function readBinding({ harness = "pi", session, env = process.env } = {})
   if (!workId) {
     return null;
   }
-  return { workId, kind: kind || null, root: root || null, harness, session };
+  const recorded = path.basename(file).slice(0, -(String(session).length + 1));
+  return { workId, kind: kind || null, root: root || null, harness: recorded || harness, session };
 }
 
 export function unbindWork({ harness = "pi", session, env = process.env } = {}) {
   if (!session) {
     return false;
   }
+  // Снимается та привязка, которую действительно нашли: иначе release оставлял бы
+  // файл чужого харнесса жить и сессия осталась бы привязанной после «отвязки».
+  const file = bindingFileFor({ harness, session, env });
+  if (!file) {
+    return false;
+  }
   try {
-    fs.unlinkSync(bindingPath({ harness, session, env }));
+    fs.unlinkSync(file);
     return true;
   } catch {
     return false;
@@ -358,10 +402,13 @@ export function unbindWork({ harness = "pi", session, env = process.env } = {}) 
  *  · neither — no binding at all, which is a legitimate state (a session that
  *    has not started any work), not an invitation to pick a neighbour.
  */
-export function activeContext({ env = process.env, workspaceRoot = null } = {}) {
+export function activeContext({ env = process.env, workspaceRoot = null, harness: harnessArg = null, session: sessionArg = null } = {}) {
   const explicit = env[WORK_ID_ENV];
-  const harness = env[HARNESS_ENV] || "pi";
-  const session = env[OWNER_SESSION_ENV] || null;
+  // Явно переданные харнесс и сессия важнее окружения: `--session` — это и есть
+  // ответ «моя сессия такая». Игнорировать его значило печатать привязку, которую
+  // сам же не читаешь: `work show` выходил «not bound» при живом файле сессии.
+  const harness = harnessArg || env[HARNESS_ENV] || "pi";
+  const session = sessionArg || env[OWNER_SESSION_ENV] || null;
 
   if (explicit) {
     const { work, corrupt, file } = readWork(explicit, env);
@@ -408,8 +455,8 @@ export function activeContext({ env = process.env, workspaceRoot = null } = {}) 
  * goes through here, so the refusal names the action and the two ways out
  * instead of quietly acting on whatever it found.
  */
-export function requireActive({ env = process.env, workspaceRoot = null, action = "do this" } = {}) {
-  const context = activeContext({ env, workspaceRoot });
+export function requireActive({ env = process.env, workspaceRoot = null, harness = null, session = null, action = "do this" } = {}) {
+  const context = activeContext({ env, workspaceRoot, harness, session });
   if (context.work) {
     return context.work;
   }
@@ -532,7 +579,7 @@ export function heartbeatWork({ workId, harness = "pi", session, pid = process.p
   }
 }
 
-export function releaseWork({ workId, harness = "pi", session, force = false } = {}, env = process.env) {
+export function releaseWork({ workId, harness = "pi", session, force = false, clean = false, mr = null, jobs = [] } = {}, env = process.env) {
   const released = { value: false, conflict: null };
   try {
     mutateWork(
@@ -543,8 +590,16 @@ export function releaseWork({ workId, harness = "pi", session, force = false } =
           released.conflict = owner;
           return record;
         }
+        if (clean) {
+          cleanupWorktrees(record, { mr, jobs });
+        }
         released.value = true;
-        return { ...record, owner: null, lifecycle: record.lifecycle === "done" ? "done" : "released" };
+        return {
+          ...record,
+          owner: null,
+          lifecycle: clean ? "done" : record.lifecycle === "done" ? "done" : "released",
+          mergeRequest: clean ? String(mr).trim() : record.mergeRequest
+        };
       },
       env
     );
@@ -552,7 +607,7 @@ export function releaseWork({ workId, harness = "pi", session, force = false } =
     // A lock we never got, or a live owner who refused, must not cost this
     // session its binding; a record that no longer exists must, or the session
     // stays pointed at an id nothing can resolve.
-    if (error?.code === "locked") {
+    if (error?.code === "locked" || clean) {
       throw error;
     }
     unbindWork({ harness, session, env });

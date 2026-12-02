@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,7 +33,7 @@ import {
 import { belongsToWork } from "../plugins/pi/scripts/lib/fleet-events.mjs";
 import { createJobRecord, jobsOfWork, resolveCancelableJob, resolveResultJob } from "../plugins/pi/scripts/lib/jobs.mjs";
 import { upsertJob } from "../plugins/pi/scripts/lib/state.mjs";
-import { createWorktree, planWorktree, verifyPlacement } from "../plugins/pi/scripts/lib/worktrees.mjs";
+import { createWorktree, defaultWorktreePath, planWorktree, verifyPlacement } from "../plugins/pi/scripts/lib/worktrees.mjs";
 import { renderWorkReport } from "../plugins/pi/scripts/lib/render.mjs";
 
 /**
@@ -356,6 +356,85 @@ test("the report says which work, from where, and owned by whom", async () => {
     assert.match(report, /Source: session binding/);
     assert.match(report, /Owner: pi:session-7 \(pid \d+, live\)/);
     assert.match(report, /No runs registered/);
+  });
+});
+
+test("default task trees use the hidden workspace directory", async () => {
+  await withFixture(async ({ root, workspaceRoot }) => {
+    const repo = initRepo(path.join(root, "repo"));
+    const workId = "work-hidden-abcdef01";
+    const target = defaultWorktreePath({ repo, workId, workspaceRoot });
+    assert.equal(target, path.join(workspaceRoot, ".worktrees", workId));
+    assert.notEqual(target, path.join(root, "worktrees", workId));
+
+    const created = createWork({ kind: "work", root: path.join(root, "task"), workspaceRoot });
+    assert.equal(created.work.workspaceRoot, workspaceRoot);
+    assert.equal(created.work.mergeRequest, null);
+  });
+});
+
+test("clean release removes only a clean pushed tree after an MR", async () => {
+  await withFixture(async ({ root, agentsHome }) => {
+    const cli = path.join(process.cwd(), "plugins", "pi", "scripts", "pi-companion.mjs");
+    const workspace = path.join(root, "workspace");
+    const repo = initRepo(path.join(root, "repo"));
+    fs.mkdirSync(workspace, { recursive: true });
+    const env = { ...process.env, AGENTS_HOME: agentsHome, PI_COMPANION_SESSION_ID: "cleanup-1" };
+    const created = JSON.parse(execFileSync(
+      process.execPath,
+      [cli, "work", "create", "--kind", "work", "--title", "cleanup", "--root", path.join(root, "task"), "--repo", repo, "--isolate", "--json"],
+      { cwd: workspace, env, encoding: "utf8" }
+    ));
+    const work = created.work;
+    const tree = work.repos[0].worktree;
+    assert.equal(tree, path.join(fs.realpathSync(workspace), ".worktrees", work.workId));
+    assert.equal(fs.existsSync(tree), true);
+
+    const releaseWithoutMr = () => spawnSync(
+      process.execPath,
+      [cli, "work", "release", work.workId, "--clean", "--json"],
+      { cwd: workspace, env, encoding: "utf8" }
+    );
+    let result = releaseWithoutMr();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /merge request/i);
+    assert.equal(fs.existsSync(tree), true);
+
+    const release = () => spawnSync(
+      process.execPath,
+      [cli, "work", "release", work.workId, "--clean", "--mr", "https://example.test/mr/7", "--json"],
+      { cwd: workspace, env, encoding: "utf8" }
+    );
+    fs.writeFileSync(path.join(tree, "dirty.txt"), "keep me\n");
+    result = release();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /uncommitted|untracked/);
+    assert.equal(fs.existsSync(tree), true);
+    fs.rmSync(path.join(tree, "dirty.txt"));
+
+    result = release();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /upstream|remote branch/);
+    assert.equal(fs.existsSync(tree), true);
+
+    const remote = path.join(root, "remote.git");
+    fs.mkdirSync(remote, { recursive: true });
+    git(remote, "init", "-q", "--bare");
+    git(repo, "remote", "add", "origin", remote);
+    git(tree, "push", "-q", "-u", "origin", work.repos[0].branch);
+    upsertJob(workspace, { id: "pi-active-cleanup", workId: work.workId, status: "running", pid: process.pid });
+    result = release();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /active run/);
+    assert.equal(fs.existsSync(tree), true);
+    upsertJob(workspace, { id: "pi-active-cleanup", workId: work.workId, status: "completed" });
+
+    result = release();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.existsSync(tree), false);
+    assert.equal(loadWork(work.workId).lifecycle, "done");
+    assert.equal(loadWork(work.workId).mergeRequest, "https://example.test/mr/7");
+    assert.equal(readBinding({ harness: "pi", session: "cleanup-1" }), null);
   });
 });
 

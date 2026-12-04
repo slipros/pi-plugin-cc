@@ -15,6 +15,7 @@ import {
   upsertJob,
   writeJobFile
 } from "./state.mjs";
+import { activeContext, registerJob, requireActive, WorkContextError } from "./work-context.mjs";
 
 export const SESSION_ID_ENV = "PI_COMPANION_SESSION_ID";
 export const DEFAULT_MAX_STATUS_JOBS = 8;
@@ -218,9 +219,14 @@ function matchJob(jobs, reference) {
  * delegating at once, the answer to "what is still going" was buried under
  * whatever each workspace had finished earlier that day.
  */
-export function filterJobs(jobs, { status = null, preset = null, model = null } = {}) {
+export function filterJobs(jobs, { status = null, preset = null, model = null, workId = null } = {}) {
   const wanted = status ? new Set(String(status).split(",").map((entry) => entry.trim()).filter(Boolean)) : null;
   return jobs.filter((job) => {
+    // Filtering by work asks the run's own record, which is the only field that
+    // survives the shell moving between checkouts.
+    if (workId && job.workId !== workId) {
+      return false;
+    }
     if (wanted && !wanted.has(String(job.status))) {
       return false;
     }
@@ -238,10 +244,15 @@ export function filterJobs(jobs, { status = null, preset = null, model = null } 
 
 export function buildStatusSnapshot(
   workspaceRoot,
-  { jobId = null, all = false, global: everywhere = false, status = null, preset = null, model = null } = {}
+  { jobId = null, all = false, global: everywhere = false, status = null, preset = null, model = null, workId = null } = {}
 ) {
+  // `--work` фильтрует по работе, а работа — это индекс, а не каталог: запуск,
+  // ушедший в дерево задачи, лежал в другом бакете, и `status --work` печатал
+  // пусто при живом прогоне.
   const source = everywhere ? listJobsEverywhere() : listJobs(workspaceRoot);
-  const jobs = sortJobsNewestFirst(source).map(enrichJob);
+  const jobs = workId && !jobId && !everywhere
+    ? jobsOfWork(workspaceRoot, { workId })
+    : sortJobsNewestFirst(source).map(enrichJob);
 
   if (jobId) {
     const { job, elsewhere } = everywhere
@@ -253,7 +264,7 @@ export function buildStatusSnapshot(
     return { jobs: [job], filtered: false, total: jobs.length, global: everywhere, elsewhere };
   }
 
-  const matching = filterJobs(jobs, { status, preset, model });
+  const matching = filterJobs(jobs, { status, preset, model, workId });
   const visible = all ? matching : matching.slice(0, DEFAULT_MAX_STATUS_JOBS);
   return {
     jobs: visible,
@@ -263,7 +274,30 @@ export function buildStatusSnapshot(
   };
 }
 
-export function resolveResultJob(workspaceRoot, jobId = null) {
+/**
+ * Every run registered to this work, wherever its bucket happens to be.
+ *
+ * The list is an index; the job record's own `workId` is the authority. Reading
+ * both means a registration lost between two writes costs nothing — the run is
+ * still found by the work it stamped itself with.
+ */
+export function jobsOfWork(workspaceRoot, work) {
+  if (!work?.workId) {
+    return [];
+  }
+  const seen = new Set();
+  const found = [];
+  for (const job of [...listJobs(workspaceRoot), ...listJobsEverywhere()]) {
+    if (job?.workId !== work.workId || seen.has(job.id)) {
+      continue;
+    }
+    seen.add(job.id);
+    found.push(job);
+  }
+  return sortJobsNewestFirst(found).map(enrichJob);
+}
+
+export function resolveResultJob(workspaceRoot, jobId = null, { env = process.env } = {}) {
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).map(enrichJob);
 
   if (jobId) {
@@ -271,23 +305,41 @@ export function resolveResultJob(workspaceRoot, jobId = null) {
     if (!job) {
       throw new Error(`No pi job matches "${jobId}".`);
     }
+    // Запись без `workId` — законное наследство и читается по явному id. Запись
+    // ЧУЖОЙ работы — нет: иначе ответ одной задачи выдавался за ответ другой.
+    const current = activeContext({ env, workspaceRoot });
+    if (job.workId && current.work && job.workId !== current.work.workId) {
+      throw new Error(
+        `Job ${job.id} belongs to work ${job.workId}, not to ${current.work.workId}. ` +
+          "A run of another work is not this work's answer."
+      );
+    }
     // The stored record sits in ITS OWN bucket: reading it from the caller's
     // workspace would silently return null for a job found elsewhere.
     return { job, stored: readStoredJob(elsewhere ?? workspaceRoot, job.id), elsewhere };
   }
 
-  if (!jobs.length) {
-    throw new Error("No pi jobs have been recorded for this workspace yet.");
+  // Without an id the answer has to come from the work this session is bound to:
+  // "the newest finished job in this directory" is another session's run as soon
+  // as two works share a checkout, and it was read as this work's answer.
+  const work = requireActive({ env, workspaceRoot, action: "pick a job result" });
+  const mine = jobsOfWork(workspaceRoot, work);
+  if (!mine.length) {
+    throw new Error(`Work ${work.workId} has no registered runs yet.`);
   }
-
-  const finished = jobs.find((job) => ["completed", "failed", "cancelled"].includes(job.status));
+  const finished = mine.find((job) => ["completed", "failed", "cancelled"].includes(job.status));
   if (!finished) {
-    const running = jobs[0];
+    const running = mine[0];
     throw new Error(
-      `No finished pi job yet. Job ${running.id} is ${running.status}; check /pi:status for progress.`
+      `No finished run of work ${work.workId} yet. Job ${running.id} is ${running.status}; ` +
+        "wait for it with `wait <job-id>`."
     );
   }
-  return { job: finished, stored: readStoredJob(workspaceRoot, finished.id) };
+  return {
+    job: finished,
+    stored: readStoredJob(finished.workspaceRoot ?? workspaceRoot, finished.id),
+    work
+  };
 }
 
 /**
@@ -311,9 +363,8 @@ export function listCancelableJobs(workspaceRoot, { global: everywhere = false }
   return sortJobsNewestFirst(source).map(enrichJob).filter(isCancelable);
 }
 
-export function resolveCancelableJob(workspaceRoot, jobId = null) {
+export function resolveCancelableJob(workspaceRoot, jobId = null, { env = process.env } = {}) {
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).map(enrichJob);
-  const cancelable = jobs.filter(isCancelable);
 
   if (jobId) {
     const job = matchJob(jobs, jobId);
@@ -323,12 +374,16 @@ export function resolveCancelableJob(workspaceRoot, jobId = null) {
     return job;
   }
 
+  // Cancelling is the one command where a wrong guess kills work: a standalone
+  // task's `cancel` must not stop the neighbouring epic's run.
+  const work = requireActive({ env, workspaceRoot, action: "choose a job to cancel" });
+  const cancelable = jobsOfWork(workspaceRoot, work).filter(isCancelable);
   if (!cancelable.length) {
-    throw new Error("No running pi job to cancel.");
+    throw new Error(`No running run of work ${work.workId} to cancel.`);
   }
   if (cancelable.length > 1) {
     throw new Error(
-      `Multiple pi jobs are running (${cancelable
+      `Multiple runs of work ${work.workId} are live (${cancelable
         .map((job) => job.id)
         .join(", ")}). Pass the job id you want to cancel.`
     );
@@ -336,14 +391,39 @@ export function resolveCancelableJob(workspaceRoot, jobId = null) {
   return cancelable[0];
 }
 
+/**
+ * The record a run is created with.
+ *
+ * This is where a run learns whose it is. Both the detached start and the tracked
+ * foreground run come through here, so no run can exist that the work store
+ * cannot name — and a run started with no work bound says so (`workId: null`)
+ * instead of being adopted later by whoever asks first.
+ *
+ * `claudeSessionId` and the work owner are kept apart deliberately: one is the
+ * session of the harness that ordered the run, the other is the pi session the
+ * run itself opens. They were the same field once, and every resume then looked
+ * like a new owner.
+ */
 export function createJobRecord(base, env = process.env) {
   const sessionId = env[SESSION_ID_ENV];
-  return {
+  const context = activeContext({ env });
+  const workId = base.workId ?? context.work?.workId ?? null;
+  const owner = context.work ? `${context.harness}:${context.session ?? "nosession"}` : null;
+  const record = {
     ...base,
     createdAt: nowIso(),
-    ...(sessionId ? { claudeSessionId: sessionId } : {})
+    ...(sessionId ? { claudeSessionId: sessionId } : {}),
+    ...(workId ? { workId } : {}),
+    ...(owner ? { workOwner: owner } : {}),
+    ...(context.problem ? { workProblem: context.problem } : {})
   };
+  if (workId && record.id) {
+    registerJob({ workId, jobId: record.id }, env);
+  }
+  return record;
 }
+
+export { WorkContextError };
 
 /**
  * Execute a job while keeping its on-disk record in sync, so /pi:status and

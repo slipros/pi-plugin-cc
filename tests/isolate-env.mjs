@@ -22,3 +22,9 @@ for (const key of Object.keys(process.env)) {
 for (const key of ["PI_COMPANION_WORK_ID", "PI_COMPANION_SESSION_ID", "PI_COMPANION_HARNESS", "WORK_CONTEXT_DIR"]) {
   delete process.env[key];
 }
+
+// The personal config moved to `$XDG_CONFIG_HOME/pia/config.json`, and a test
+// that isolates HOME by itself would still read the developer's real fleet when
+// the shell exports XDG_CONFIG_HOME. Clearing it here makes the HOME a test sets
+// the whole answer; tests that exercise the XDG path set it themselves.
+delete process.env.XDG_CONFIG_HOME;

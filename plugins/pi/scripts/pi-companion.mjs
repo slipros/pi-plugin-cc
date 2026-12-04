@@ -46,6 +46,7 @@ import {
   createProgressReporter,
   enrichJob,
   isCancelable,
+  jobsOfWork,
   listCancelableJobs,
   readStoredJob,
   resolveCancelableJob,
@@ -129,9 +130,34 @@ import {
   renderStatsReport,
   renderStatusReport,
   renderStoredJobResult,
-  renderWaitReport
+  renderWaitReport,
+  renderWorkCreated,
+  renderWorkIsolated,
+  renderWorkList,
+  renderWorkReport,
+  renderWorkResumed
 } from "./lib/render.mjs";
 import { resolveRunRoot, resolveWorkspaceRoot } from "./lib/workspace.mjs";
+import {
+  HARNESS_ENV,
+  OWNER_SESSION_ENV,
+  WORK_ID_ENV,
+  activeContext,
+  adoptWorkJobs,
+  bindWork,
+  claimWork,
+  createWork,
+  listWorks,
+  mutateWork,
+  loadWork,
+  ownerIsLive,
+  readBinding,
+  releaseWork,
+  requireActive,
+  workIdFor,
+  workPaths
+} from "./lib/work-context.mjs";
+import { createWorktree, defaultWorktreePath, inspectRepo, planWorktree, verifyPlacement } from "./lib/worktrees.mjs";
 import {
   databasePath,
   openDatabase,
@@ -373,7 +399,21 @@ const KNOWN_FLAGS = new Set([
   "reset-all",
   "kind",
   "poll",
-  "workspace"
+  "workspace",
+  "work",
+  "work-id",
+  "owner",
+  "root",
+  "title",
+  "spec",
+  "repo",
+  "worktree",
+  "branch",
+  "force",
+  "isolate",
+  "clean",
+  "mr",
+  "harness"
 ]);
 
 /**
@@ -408,11 +448,11 @@ function usage() {
     `  ${self} presets [--json]`,
     `  ${self} delegate [flags] <prompt>`,
     `  ${self} review [flags] [focus text]`,
-    `  ${self} status [job-id] [--all] [--global] [--running]`,
+    `  ${self} status [job-id] [--all] [--global] [--running] [--work]`,
     "                          [--status <s,s>] [--preset <name>] [--model <id>] [--json]",
     `  ${self} result [job-id] [--diff] [--json]`,
     `  ${self} wait [job-id...] [--all] [--for <seconds>] [--json]`,
-    `  ${self} events [--follow [--for <s>]] [--tail <n>] [--poll <s>] [--workspace] [--json]`,
+    `  ${self} events [--follow [--for <s>]] [--tail <n>] [--poll <s>] [--workspace|--work] [--json]`,
     `  ${self} runs [run-id] [--all] [--limit N] [--days N] [--model <id>]`,
     "                        [--preset <name>] [--kind delegate|review] [--prune] [--json]",
     `  ${self} rerun <run-id> [--append <text>] [--prompt <text>|--stdin] [run flags]`,
@@ -425,6 +465,10 @@ function usage() {
     `  ${self} pools [--reset <pool>|--reset-all] [--json]`,
     `  ${self} sandbox [status|build [name|--all]|clean] [--image <tag>]`,
     "                            [--dockerfile <name|path>] [--pi-version <v>]",
+    `  ${self} work [show|list|create|bind|resume|release|isolate|check] [args] [--json]`,
+    "                            [--root <dir>] [--kind work|epic] [--title <t>] [--spec <path>]",
+    "                            [--repo <path>...] [--isolate] [--branch <name>] [--session <id>]",
+    "                            work release [<work-id>] [--clean --mr <url>] — remove clean, pushed trees after MR",
     "",
     "Run flags:",
     "  --model <id>            model id or pattern (provider/model[:thinking])",
@@ -546,7 +590,7 @@ function output(rendered, payload, asJson) {
   process.stdout.write(rendered.endsWith("\n") ? rendered : `${rendered}\n`);
 }
 
-function resolveSessionReference(workspaceRoot, reference) {
+function resolveSessionReference(workspaceRoot, reference, { env = process.env } = {}) {
   const value = String(reference ?? "").trim();
   if (!value) {
     return null;
@@ -554,9 +598,13 @@ function resolveSessionReference(workspaceRoot, reference) {
   if (value !== "last" && value !== "latest") {
     return value;
   }
-  const previous = sortJobsNewestFirst(listJobs(workspaceRoot)).find((job) => job.sessionId);
+  // "last" means the last run OF THIS WORK. It used to mean the newest job in
+  // the directory, so a `continue last` in a standalone task resumed the
+  // neighbouring epic's pi session with this task's instruction.
+  const work = requireActive({ env, workspaceRoot, action: 'resolve "last" to a session' });
+  const previous = jobsOfWork(workspaceRoot, work).find((job) => job.sessionId);
   if (!previous) {
-    throw new Error("No previous pi session recorded for this workspace.");
+    throw new Error(`No previous pi session is recorded for work ${work.workId}; pass an explicit session id.`);
   }
   return previous.sessionId;
 }
@@ -1964,9 +2012,19 @@ async function commandReview(argv, workspaceRoot) {
 
 async function commandStatus(argv, workspaceRoot) {
   const { flags, positional } = parseArgs(argv, {
-    booleans: ["json", "all", "global", "running"],
-    strings: ["status", "preset", "model"]
+    booleans: ["json", "all", "global", "running", "work"],
+    strings: ["status", "preset", "model", "work-id", "harness", "session"]
   });
+  // `--work` is the bound work, `--work-id` any named one. Either way the list
+  // is filtered by the work a run was registered to, not by its directory.
+  const workId = flags.work
+    ? requireActive({
+        workspaceRoot,
+        harness: flags.harness ?? null,
+        session: flags.session ?? null,
+        action: "filter the job list by work"
+      }).workId
+    : flags["work-id"] ?? null;
   const snapshot = buildStatusSnapshot(workspaceRoot, {
     jobId: positional[0] ?? null,
     all: Boolean(flags.all),
@@ -1975,7 +2033,8 @@ async function commandStatus(argv, workspaceRoot) {
     // `--running` is the shorthand for the only filter anyone types by hand.
     status: flags.running ? "running,pending" : (flags.status ?? null),
     preset: flags.preset ?? null,
-    model: flags.model ?? null
+    model: flags.model ?? null,
+    workId
   });
   noteForeignBucket(snapshot.elsewhere);
   output(renderStatusReport(snapshot), snapshot, Boolean(flags.json));
@@ -2059,7 +2118,9 @@ async function commandSteer(argv, workspaceRoot) {
 
   const target = explicitId
     ? jobs.find((job) => job.id === explicitId || job.id.endsWith(explicitId))
-    : jobs.find((job) => job.status === "running");
+    : jobsOfWork(workspaceRoot, requireActive({ workspaceRoot, action: "pick a run to steer" })).find(
+        (job) => job.status === "running"
+      );
 
   if (!target) {
     throw new Error(
@@ -2116,13 +2177,15 @@ async function commandWatch(argv, workspaceRoot) {
 
   const reference = positional[0] ?? null;
   const findTarget = () => {
-    const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).map(enrichJob);
-    if (!jobs.length) {
-      return null;
+    if (reference) {
+      const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).map(enrichJob);
+      return jobs.find((job) => job.id === reference || job.id.endsWith(reference)) ?? null;
     }
-    return reference
-      ? (jobs.find((job) => job.id === reference || job.id.endsWith(reference)) ?? null)
-      : (jobs.find((job) => job.status === "running") ?? jobs[0]);
+    // Watching without an id follows THIS work's newest run. Following the
+    // newest run in the directory is how a standalone task watched the epic next
+    // door and called its transcript its own.
+    const own = jobsOfWork(workspaceRoot, requireActive({ workspaceRoot, action: "pick a run to watch" }));
+    return own.find((job) => job.status === "running") ?? own[0] ?? null;
   };
 
   // `delegate --background` prints the job id before the detached child has
@@ -2552,8 +2615,8 @@ async function commandCancel(argv, workspaceRoot) {
  */
 async function commandEvents(argv, workspaceRoot) {
   const { flags } = parseArgs(argv, {
-    booleans: ["json", "follow", "workspace"],
-    strings: ["for", "tail", "poll"]
+    booleans: ["json", "follow", "workspace", "work"],
+    strings: ["for", "tail", "poll", "work-id", "owner"]
   });
 
   // Following starts at the end of the log by default: replaying an epic's
@@ -2568,7 +2631,27 @@ async function commandEvents(argv, workspaceRoot) {
     flags.poll === undefined ? DEFAULT_EVENT_POLL_SECONDS : positiveNumber(flags.poll, "--poll");
   const followSeconds = flags.for === undefined ? null : positiveNumber(flags.for, "--for");
 
-  const belongsHere = (event) => !flags.workspace || event.workspaceRoot === workspaceRoot;
+  // `--work` scopes the channel to the work this session is bound to, and
+  // `--work-id`/`--owner` to any named work or session. Without one of them the
+  // channel stays a workspace-wide overview — it is a watch, not a delivery,
+  // and a watcher that sees other work's endings but acts only on its own job
+  // ids is the intended shape.
+  const workFilter = flags.work
+    ? requireActive({ workspaceRoot, action: "scope the fleet channel to a work" }).workId
+    : flags["work-id"] ?? null;
+
+  const belongsHere = (event) => {
+    if (flags.workspace && event.workspaceRoot !== workspaceRoot) {
+      return false;
+    }
+    if (workFilter && event.workId !== workFilter) {
+      return false;
+    }
+    if (flags.owner && event.workOwner !== flags.owner) {
+      return false;
+    }
+    return true;
+  };
   const write = (event) => {
     process.stdout.write(flags.json ? `${JSON.stringify(event)}\n` : `${formatFleetEvent(event)}\n`);
   };
@@ -2677,12 +2760,16 @@ async function commandWait(argv, workspaceRoot) {
         return job.id;
       });
     }
-    const live = jobs.filter((job) => !isTerminalStatus(job.status));
+    const live = jobsOfWork(workspaceRoot, requireActive({ workspaceRoot, action: "pick a run to wait for" })).filter(
+      (job) => !isTerminalStatus(job.status)
+    );
     if (!live.length) {
       throw new Error(
-        flags.all ? "No pi jobs are running in this workspace." : "No running pi job to wait for."
+        flags.all ? "No runs of this work are running." : "No running run of this work to wait for."
       );
     }
+    // A work's own runs are unambiguous targets; several of them are not, and
+    // blocking on somebody else's is the defect this scoping removes.
     return flags.all ? live.map((job) => job.id) : [live[0].id];
   };
 
@@ -2936,6 +3023,315 @@ async function commandRerun(argv, workspaceRoot) {
   return execution.exitStatus === 0 ? 0 : 1;
 }
 
+/**
+ * What this session's work is, made explicit.
+ *
+ * Every other command reads the answer from here — the environment of a run, the
+ * job records and the session binding — and none of them infers it from the
+ * directory. This command is the only place that may create or change it, which
+ * is why it is also the only place a human is expected to look at.
+ */
+async function commandWork(argv, workspaceRoot) {
+  const [subcommand = "show", ...rest] = argv;
+  const { flags, positional, unknown } = parseArgs(rest, {
+    booleans: ["json", "force", "isolate", "clean"],
+    // `cwd` — не украшение: без него `work check --cwd <чужой каталог>` молча
+    // проверял workspaceRoot и печатал OK для каталога, которого никто не
+    // смотрел. `repo` собирается массивом: их у эпика столько, сколько
+    // затронутых репозиториев.
+    strings: ["root", "kind", "title", "spec", "worktree", "branch", "session", "harness", "work-id", "cwd", "mr"],
+    collect: ["repo"]
+  });
+  if (unknown.length) {
+    throw new Error(
+      `Unknown option for \`work ${subcommand}\`: ${unknown.join(" ")}. ` +
+        "A silently ignored flag turns a check into a false green."
+    );
+  }
+
+  const harness = flags.harness ?? process.env[HARNESS_ENV] ?? "pi";
+  const session = flags.session ?? process.env[OWNER_SESSION_ENV] ?? null;
+  const target = positional[0] ?? flags["work-id"] ?? null;
+  const context = { flags, positional, harness, session, workspaceRoot, target, json: Boolean(flags.json) };
+
+  const handler = WORK_SUBCOMMANDS[subcommand];
+  if (!handler) {
+    throw new Error(
+      `Unknown work subcommand "${subcommand}". Use ${Object.keys(WORK_SUBCOMMANDS).join(", ")}.`
+    );
+  }
+  return handler(context);
+}
+
+/**
+ * A binding names one session of one harness.
+ *
+ * Everything that writes refuses without it: a machine-wide or user-wide
+ * binding is the very assumption this store removes, and an operator who really
+ * means "this shell" has `--session` to say so explicitly.
+ */
+function requireWorkSession(session, action) {
+  if (!session) {
+    throw new Error(
+      `Cannot ${action} without a session id: a binding names one session, and a machine-wide binding is the ` +
+        "assumption this replaces. Pass --session <id>, or run it from inside the session."
+    );
+  }
+  return session;
+}
+
+function workShow({ workspaceRoot, json, flags, harness, session }) {
+  const active = activeContext({ workspaceRoot, harness, session });
+  const binding = readBinding({ harness, session });
+  const jobs = active.work ? jobsOfWork(workspaceRoot, active.work) : [];
+  return output(
+    renderWorkReport({
+      context: { ...active, ownerLive: active.work ? ownerIsLive(active.work) : false },
+      binding,
+      jobs,
+      paths: workPaths()
+    }),
+    { context: active, binding, jobs: jobs.map((job) => ({ id: job.id, status: job.status, title: job.title })) },
+    json || Boolean(flags.json)
+  );
+}
+
+function workList({ json }) {
+  const works = listWorks();
+  return output(renderWorkList(works), { works }, json);
+}
+
+function workCreate({ flags, workspaceRoot, harness, session, json }) {
+  const owner = requireWorkSession(session, "create a work");
+  const kind = flags.kind ?? "work";
+  if (kind !== "work" && kind !== "epic") {
+    throw new Error(`--kind expects "work" or "epic", got "${kind}".`);
+  }
+  const slug = slugify(flags.title ?? path.basename(workspaceRoot));
+  const root = path.resolve(
+    flags.root ?? path.join(workspaceRoot, "workspace", "docs", kind === "epic" ? "epics" : "work", slug)
+  );
+  // Две отдельные задачи из одного checkout не должны становиться одной работой:
+  // id выводится из корня, а корень по умолчанию один и тот же. Без явного
+  // --title/--root второй `create` угадал бы не то, что просили.
+  if (!flags.root && !flags.title && fs.existsSync(path.join(root, "WORK.md"))) {
+    throw new Error(
+      `A work already lives at ${root}. Two tasks in one checkout need their own --title (or --root): ` +
+        "one work id, one branch and one tree for both is exactly the conflation this store removes."
+    );
+  }
+  const repos = [].concat(flags.repo ?? []);
+  // Сначала план, потом запись, потом деревья: сбой на любом шаге не оставляет
+  // деревьев без работы и работы без владельца.
+  const prepared = repos.map((repo) => ({
+    repo: path.resolve(repo),
+    worktree: flags.worktree ?? defaultWorktreePath({ repo, workId: workIdFor({ kind, root }), workspaceRoot }),
+    branch: flags.branch ?? `work/${slug}`,
+    base: null,
+    head: null,
+    isolated: Boolean(flags.isolate)
+  }));
+
+  const { work, created } = createWork({
+    kind,
+    root,
+    title: flags.title ?? null,
+    spec: flags.spec ?? null,
+    repos: prepared,
+    harness,
+    session: owner,
+    workspaceRoot
+  });
+  // Владение — раньше привязки: иначе конфликтующий claim оставлял сессию
+  // привязанной к работе, которой она не владеет.
+  claimWork({ workId: work.workId, harness, session: owner, force: Boolean(flags.force) });
+  bindWork({ workId: work.workId, harness, session: owner });
+  const built = prepared.map((plan) => prepareRepoTree({ ...plan, isolate: plan.isolated }));
+  const final = built.some((entry) => entry.isolated)
+    ? mutateWork(work.workId, (record) => ({ ...record, repos: built }))
+    : work;
+  writeWorkStub(final);
+  return output(
+    renderWorkCreated({ work: final, created, repos: built }),
+    { work: final, created, repos: built },
+    json
+  );
+}
+
+function prepareRepoTree({ repo, worktree, branch, isolate }) {
+  const plan = planWorktree({ repo, worktree, branch });
+  const done = isolate ? createWorktree(plan) : { ...plan, created: false };
+  return {
+    repo: plan.repo,
+    worktree: isolate ? plan.worktree : null,
+    branch: plan.branch,
+    base: plan.base,
+    head: done.head ?? null,
+    isolated: Boolean(isolate)
+  };
+}
+
+function workBind({ context, flags, harness, session, target, json }) {
+  const owner = requireWorkSession(session, "bind a work");
+  if (!target) {
+    throw new Error("work bind needs the work id: `work bind <work-id>`.");
+  }
+  const result = bindWork({ workId: target, harness, session: owner });
+  return output(
+    renderWorkCreated({ work: result.work, created: false, repos: result.work.repos }),
+    result,
+    json || Boolean(flags.json)
+  );
+}
+
+/**
+ * Pick a work back up in a new session.
+ *
+ * The jobs are re-indexed from their own records first: a previous session may
+ * have died between writing a run and registering it, and a resumed work whose
+ * history is missing a run is exactly how a result gets re-run or lost.
+ */
+function workResume({ workspaceRoot, harness, session, target, flags, json }) {
+  const owner = requireWorkSession(session, "resume a work");
+  const workId = target ?? activeContext({ workspaceRoot, harness, session }).work?.workId;
+  if (!workId) {
+    throw new Error("work resume needs the work id of the work being picked up.");
+  }
+  const adopted = adoptWorkJobs({ workId, jobs: listJobsEverywhere() });
+  const claimed = claimWork({ workId, harness, session: owner, force: Boolean(flags.force) });
+  bindWork({ workId, harness, session: owner });
+  const jobs = jobsOfWork(workspaceRoot, adopted);
+  return output(
+    renderWorkResumed({ work: adopted, owner: claimed, jobs }),
+    { work: adopted, owner: claimed, jobs: jobs.map((job) => ({ id: job.id, status: job.status })) },
+    json || Boolean(flags.json)
+  );
+}
+
+function workRelease({ workspaceRoot, harness, session, target, flags, json }) {
+  const owner = requireWorkSession(session, "release a work");
+  const workId = target ?? activeContext({ workspaceRoot, harness, session }).work?.workId;
+  if (!workId) {
+    throw new Error("work release needs the work id to release.");
+  }
+  const released = releaseWork({
+    workId,
+    harness,
+    session: owner,
+    force: Boolean(flags.force),
+    clean: Boolean(flags.clean),
+    mr: flags.mr ?? null,
+    jobs: listJobsEverywhere()
+  });
+  return output(
+    released ? `Released ${workId} and cleared this session's binding.\n` : `Nothing to release on ${workId}.\n`,
+    { released, workId },
+    json || Boolean(flags.json)
+  );
+}
+
+/**
+ * Give the work its own trees, from the BASE it recorded.
+ *
+ * Not from the shared checkout's current HEAD: the point of the recorded base is
+ * that a tree made later still starts where the work started, instead of on top
+ * of whatever landed in between.
+ */
+function workIsolate({ workspaceRoot, target, json }) {
+  const work = target ? loadWork(target) : requireActive({ workspaceRoot, action: "isolate this work" });
+  const repos = work.repos.map((entry) => {
+    if (entry.isolated && entry.worktree) {
+      return entry;
+    }
+    const plan = planWorktree({
+      repo: entry.repo,
+      worktree: entry.worktree ?? defaultWorktreePath({ repo: entry.repo, workId: work.workId, workspaceRoot }),
+      branch: entry.branch ?? `work/${work.workId}`,
+      base: entry.base ?? "HEAD"
+    });
+    const created = createWorktree(plan);
+    return {
+      ...entry,
+      worktree: plan.worktree,
+      branch: plan.branch,
+      base: plan.base,
+      head: created.head ?? null,
+      isolated: true
+    };
+  });
+  const updated = repos.length ? mutateWork(work.workId, (record) => ({ ...record, repos })) : work;
+  return output(renderWorkIsolated({ work: updated, repos }), { work: updated, repos }, json);
+}
+
+function workCheck({ workspaceRoot, positional, json, flags, harness, session }) {
+  const work = requireActive({ workspaceRoot, harness, session, action: "verify this directory's work" });
+  const cwd = path.resolve(flags.cwd ?? positional[0] ?? workspaceRoot);
+  // Работа без записанных деревьев (read-only или созданная без --repo) ничего не
+  // ограничивает, и «OK» для любого каталога было бы ложным зелёным — ровно тем,
+  // что гейт размещения должен ловить. Отвечаем «нечего проверять» и ненулевым кодом.
+  if (!work.repos?.length) {
+    const verdict = { ok: false, reason: "работа не записала ни одного дерева", cwd, trees: 0 };
+    process.exitCode = 2;
+    return output(
+      `NOT VERIFIED · у работы ${work.workId} нет записанных деревьев, поэтому ${cwd} подтвердить нечем.\n` +
+        "Для работы с записью в репозиторий заведите дерево: `work create --repo <путь> --isolate`.\n",
+      { ...verdict, workId: work.workId },
+      json
+    );
+  }
+  const verdict = verifyPlacement(work, { cwd });
+  return output(
+    verdict.ok
+      ? `OK · ${cwd} belongs to work ${work.workId}${verdict.here.branch ? ` on ${verdict.here.branch}` : ""}.\n`
+      : `REFUSED · ${verdict.reason}\n`,
+    { ...verdict, workId: work.workId },
+    json
+  );
+}
+
+const WORK_SUBCOMMANDS = {
+  show: workShow,
+  list: workList,
+  create: workCreate,
+  bind: workBind,
+  resume: workResume,
+  release: workRelease,
+  isolate: workIsolate,
+  check: workCheck
+};
+
+function slugify(text) {
+  return (
+    String(text ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "work"
+  );
+}
+
+/**
+ * A standalone work gets a one-screen note, not an epic's paperwork.
+ *
+ * Written only when missing: the note belongs to the human, and a resumed work
+ * must not have its own description overwritten by a re-run of `create`.
+ */
+function writeWorkStub(work) {
+  const file = path.join(work.root, "WORK.md");
+  if (fs.existsSync(file)) {
+    return;
+  }
+  const lines = [
+    `# ${work.title ?? path.basename(work.root)}`,
+    "",
+    `- work: \`${work.workId}\``,
+    `- kind: ${work.kind}`,
+    `- created: ${work.createdAt}`,
+    work.spec ? `- spec: ${work.spec}` : null,
+    ""
+  ].filter((line) => line !== null);
+  fs.writeFileSync(file, lines.join("\n"));
+}
+
 const COMMANDS = {
   setup: commandSetup,
   models: commandModels,
@@ -2955,7 +3351,8 @@ const COMMANDS = {
   watch: commandWatch,
   stats: commandStats,
   pools: commandPools,
-  sandbox: commandSandbox
+  sandbox: commandSandbox,
+  work: commandWork
 };
 
 async function main() {

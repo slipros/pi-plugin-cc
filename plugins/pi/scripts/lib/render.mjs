@@ -74,6 +74,14 @@ export function renderSetupReport(report) {
   }
   lines.push(`- System prompts: ${report.prompts.join(", ")}`);
   lines.push(`- Job state directory: \`${report.stateDir}\``);
+  if (report.telemetry) {
+    const t = report.telemetry;
+    lines.push(
+      t.enabled
+        ? `- Telemetry: **enabled** (source: ${t.source}) → \`${t.endpoint}\` · headers: ${t.headers}`
+        : `- Telemetry: off (${t.reason})`
+    );
+  }
 
   if (!modelCount) {
     lines.push("");
@@ -97,10 +105,10 @@ export function renderSetupReport(report) {
  * and the caller should not have to open a system prompt to answer it —
  * reading prompts to choose costs more than the choice.
  */
-export function presetLines(presets, capabilities = {}, limits = {}) {
+export function presetLines(presets, capabilities = {}, limits = {}, plans = {}) {
   const names = Object.keys(presets ?? {});
   if (!names.length) {
-    return ["- none configured (add a `presets` block to `.claude/pi/config.json`)"];
+    return ["- none configured (add a `presets` block to `$XDG_CONFIG_HOME/pia/config.json`)"];
   }
   return names.map((name) => {
     const preset = presets[name] ?? {};
@@ -109,7 +117,11 @@ export function presetLines(presets, capabilities = {}, limits = {}) {
     // mid-sentence with a "completed" status, and the choice between two presets
     // is often exactly this number. Absent when the catalogue was unreachable.
     const limit = limits[preset.model ?? ""] ?? null;
+    const plan = plans[name] ?? null;
     const details = [
+      // New form: a preference list of model ids, each with its pool and
+      // provider, in the order a run would try them.
+      plan ? `models ${plan.models.map((m) => `\`${m.id}\` (${m.pool}, ${m.provider})`).join(" → ")}` : null,
       preset.model
         ? `model \`${preset.model}\`${limit ? ` (ctx ${limit.context ?? "?"} · out ${limit.maxOutput ?? "?"})` : ""}`
         : null,
@@ -117,7 +129,11 @@ export function presetLines(presets, capabilities = {}, limits = {}) {
       preset.thinking ? `thinking \`${preset.thinking}\`` : null,
       preset.systemPrompt ? `prompt \`${preset.systemPrompt}\`` : null,
       preset.readOnly ? "read-only" : null,
-      preset.sandbox?.profile ? `sandbox \`${preset.sandbox.profile}\`` : null,
+      typeof preset.sandbox === "string"
+        ? `sandbox \`${preset.sandbox}\``
+        : preset.sandbox?.profile
+          ? `sandbox \`${preset.sandbox.profile}\``
+          : null,
       // Capabilities the preset does not state and the model does not carry:
       // a skill the profile mounts is invisible in both, and a caller that
       // cannot see it will route the work by the model's limits instead.
@@ -125,6 +141,10 @@ export function presetLines(presets, capabilities = {}, limits = {}) {
       caps.tags?.length ? `tags \`${caps.tags.join(", ")}\`` : null,
       // Loudest field on the line: the preset names equipment the container will
       // not have, so a run would work without the rules that equipment carries.
+      // A preset whose sandbox descriptor cannot be parsed is described as
+      // unresolvable rather than silently blank: its capabilities are unknown,
+      // and a blank line reads as "no overrides", which is a different answer.
+      caps.unresolved ? `⚠ NOT PARSED: ${caps.unresolved}` : null,
       caps.mountGaps?.length ? `⚠ NOT MOUNTED: ${caps.mountGaps.join(", ")}` : null
     ]
       .filter(Boolean)
@@ -142,8 +162,8 @@ export function presetLines(presets, capabilities = {}, limits = {}) {
  * call takes over a second, which is too slow for anything that asks on every
  * invocation, such as a hook.
  */
-export function renderPresetsReport({ presets = {}, prompts = [], capabilities = {}, limits = {} } = {}) {
-  const lines = ["# pi presets", "", ...presetLines(presets, capabilities, limits)];
+export function renderPresetsReport({ presets = {}, prompts = [], capabilities = {}, limits = {}, plans = {} } = {}) {
+  const lines = ["# pi presets", "", ...presetLines(presets, capabilities, limits, plans)];
   if (prompts.length) {
     lines.push("", "## System prompts", "", prompts.map((name) => `- \`${name}\``).join("\n"));
   }
@@ -982,7 +1002,7 @@ export function renderStatsReport({ rows, totals, by, days, database }) {
       "Вторая таблица — профиль поломки, а не стоимости. «Думает/ход» — типичное число знаков рассуждения на один " +
         "ход, усреднённое по прогонам, которые рассуждение отдают (модели без него в среднее не входят — сколько прогонов "
         + "вошло, стоит в скобках): сумма за прогон растёт с его длиной и о модели не говорит ничего, а вот " +
-        "рассуждение на ход у сорвавшихся прогонов было заметно обильнее, чем у чистых (docs/RESEARCH-truncation-flash-vs-glm.md; " +
+        "рассуждение на ход у сорвавшихся прогонов было заметно обильнее, чем у чистых (~/.agents/docs/LLM/RESEARCH-truncation-flash-vs-glm.md; " +
         "там это средние по ходу, а не медиана, которую усредняет этот столбец, — числа не совпадают, сигнал тот же). " +
         "«Ходов впустую» — ходы, ушедшие целиком в размышление, без единого слова и вызова инструмента; движок json эту " +
         "метрику не считает вовсе, и доля у таких прогонов — «н/д», а не ноль. «Ответов в потолок» — сколько раз " +
@@ -1178,4 +1198,156 @@ export function renderSessionsReport(sessions, { workspace = null, ttlMs, global
       : "Every session here is past the TTL: continue one with `--stale-ok` if its history is worth the re-billing, " +
         "or start a fresh run."
   ]);
+}
+
+/**
+ * What this session's work is, in one screen.
+ *
+ * Printed by `work show`, which is the command an operator reaches for when a
+ * run did something surprising — so the report answers the three questions that
+ * explain it: which work, taken from where (environment or binding), and owned by
+ * whom. "Where does the work come from" is the part that used to be unanswerable
+ * and cost hours of guessing at workspace heuristics.
+ */
+export function renderWorkReport({ context, binding, jobs = [], paths = null }) {
+  const lines = [context.work ? `# pi work — ${context.work.workId}` : "# pi work — not bound", ""];
+
+  if (context.problem) {
+    lines.push(`Refusing to guess: ${context.problem}.`, "");
+  }
+  if (!context.work) {
+    lines.push(
+      "This session is bound to no work, so commands that need one (wait, result, cancel, last-session " +
+        "continuation) will refuse instead of picking a neighbouring work's run.",
+      "",
+      "Start one with `work create --title \"…\"`, or adopt an existing one with `work bind <work-id>`."
+    );
+    return joinLines(lines);
+  }
+
+  const work = context.work;
+  lines.push(
+    `- Kind: ${work.kind}`,
+    `- Root: ${work.root ?? "—"}`,
+    `- Source: ${context.source === "env" ? "environment (PI_COMPANION_WORK_ID)" : "session binding"}`,
+    `- Lifecycle: ${work.lifecycle}`
+  );
+  lines.push(
+    `- Owner: ${
+      work.owner
+        ? `${work.owner.harness}:${work.owner.session} (pid ${work.owner.pid ?? "—"}, ${
+            context.ownerLive ? "live" : "not live"
+          })`
+        : "unclaimed"
+    }`
+  );
+  if (binding && binding.workId === work.workId) {
+    lines.push(`- Bound session: ${binding.harness}:${binding.session}`);
+  }
+
+  if (work.repos?.length) {
+    lines.push("", "## Trees");
+    for (const entry of work.repos) {
+      lines.push(
+        `- ${entry.worktree ?? entry.repo}${entry.branch ? ` on \`${entry.branch}\`` : ""}` +
+          `${entry.base ? ` from ${String(entry.base).slice(0, 8)}` : ""}` +
+          `${entry.isolated ? "" : " (planned, not created)"}`
+      );
+    }
+  }
+
+  lines.push("", "## Runs");
+  if (!jobs.length) {
+    lines.push("No runs registered to this work yet.");
+  } else {
+    for (const job of jobs) {
+      lines.push(jobLine(job));
+      if (job.title) {
+        lines.push(`  - Task: ${job.title}`);
+      }
+    }
+  }
+
+  if (paths) {
+    lines.push("", `Store: ${paths.root}`);
+  }
+  return joinLines(lines);
+}
+
+/** Every work the store knows about, newest activity first. */
+export function renderWorkList(works = []) {
+  const lines = ["# pi works", ""];
+  if (!works.length) {
+    lines.push("No works recorded yet.");
+    return joinLines(lines);
+  }
+  for (const work of works) {
+    const owner = work.owner ? `${work.owner.harness}:${work.owner.session}` : "unclaimed";
+    lines.push(
+      `- \`${work.workId}\` · ${work.kind} · ${(work.jobIds ?? []).length} run(s) · ${owner} · ${work.root ?? "—"}`
+    );
+  }
+  return joinLines(lines);
+}
+
+/**
+ * The answer to `work create` / `work bind`.
+ *
+ * Says plainly whether the work was new: a `create` that silently adopted an
+ * existing record is how two tasks end up as one.
+ */
+export function renderWorkCreated({ work, created, repos = [] }) {
+  const lines = [created ? `# work created — ${work.workId}` : `# work already existed — ${work.workId}`, ""];
+  lines.push(
+    `- Kind: ${work.kind}`,
+    `- Root: ${work.root ?? "—"}`,
+    "- This session is now bound to it, and owns it."
+  );
+  for (const entry of repos) {
+    lines.push(
+      `- Tree: ${entry.worktree ?? entry.repo}${entry.branch ? ` on \`${entry.branch}\`` : ""}` +
+        `${entry.base ? ` from ${String(entry.base).slice(0, 8)}` : ""}${entry.isolated ? "" : " (planned)"}`
+    );
+  }
+  lines.push("", "Runs started from here are stamped with this work and listed by `work show`.");
+  return joinLines(lines);
+}
+
+/** The answer to `work resume`: what was picked back up, and what is still live. */
+export function renderWorkResumed({ work, owner = null, jobs = [] }) {
+  const lines = [`# work resumed — ${work.workId}`, ""];
+  lines.push(
+    `- Root: ${work.root ?? "—"}`,
+    `- Ownership taken by ${owner ? `${owner.harness}:${owner.session}` : "this session"} (pid ${owner?.pid ?? "—"})`,
+    `- Runs on record: ${jobs.length}`
+  );
+  const live = jobs.filter((job) => ["running", "pending"].includes(job.status));
+  if (live.length) {
+    lines.push("", "Still live from an earlier session:");
+    for (const job of live) {
+      lines.push(jobLine(job));
+    }
+    lines.push("", "Read one with `result <job-id>`; wait for one with `wait <job-id>`.");
+  } else {
+    lines.push("", `Read the last answer with \`result\`.`);
+  }
+  return joinLines(lines);
+}
+
+/** The answer to `work isolate`: which trees exist now, and from which base. */
+export function renderWorkIsolated({ work, repos = [] }) {
+  const lines = [`# work isolated — ${work.workId}`, ""];
+  if (!repos.length) {
+    lines.push("This work records no repositories, so there is nothing to isolate.");
+    return joinLines(lines);
+  }
+  for (const entry of repos) {
+    lines.push(
+      `- ${entry.worktree ?? entry.repo}${entry.branch ? ` on \`${entry.branch}\`` : ""}` +
+        `${entry.head ? ` at ${String(entry.head).slice(0, 8)}` : ""}` +
+        `${entry.isolated ? "" : " (not created)"}`
+    );
+  }
+  lines.push("", "The shared checkout keeps its own branch and uncommitted files.");
+  return joinLines(lines);
 }

@@ -51,6 +51,11 @@ ln -s "$PWD/skills/pi" ~/.claude/skills/pi
 /pi:setup
 ```
 
+### Metrics (optional)
+
+To see tokens and cost in a collector (Prometheus, Grafana), add a few variables to your shell —
+see [docs/otel-setup.md](docs/otel-setup.md).
+
 ### `pia` — the same companion from a shell
 
 Every slash command is a subcommand of one node script, and outside Claude Code — in a brief, in a hook, in a terminal — that script otherwise has to be named by a fifty-character path. [`bin/pia`](bin/pia) is a shim that works out the path itself, following symlinks, so it serves a checkout and an installed skill alike:
@@ -94,6 +99,7 @@ The skill file ([`skills/pi/SKILL.md`](skills/pi/SKILL.md), in Russian) is what 
 | --- | --- |
 | [docs/agents.md](docs/agents.md) | Choosing a model, a system prompt and the tool set; what `presets` prints and why a preset whose equipment will not arrive refuses to run |
 | [docs/config.md](docs/config.md) | Config layers and merge rules, presets, budgets, continuation cache, output ceilings, environment variables |
+| [plugins/pi/config.example.json](plugins/pi/config.example.json) | A whole working fleet to start from — thirteen roles, three sandbox services, five pools, credentials left out (`gitProxy` is empty), the author's mount layout still in place. `make install-pia-example` copies it to `$XDG_CONFIG_HOME/pia/config.json` (0600) and links the old `~/.claude/pi/config.json` to it |
 | [docs/sandbox.md](docs/sandbox.md) | What the container gets, trusted workspaces, profiles and toolchains, images, `--cwd`/`--mount`, concurrency pools |
 | [docs/jobs.md](docs/jobs.md) | Background runs, watching and steering, waiting and notifications, the fleet view, what a run changed |
 | [docs/metrics.md](docs/metrics.md) | The run journal, what `ctx`, `tok/s` and cost actually measure, repeating a run, what the proxy records |
@@ -102,7 +108,7 @@ The skill file ([`skills/pi/SKILL.md`](skills/pi/SKILL.md), in Russian) is what 
 | [docs/dind.md](docs/dind.md) | A docker daemon inside the sandbox, parallel runs, the host-side registry mirror |
 | [docs/hooks.md](docs/hooks.md) | The gates a run works under: the bundled hooks extension, what enables which hook, and accepting a delegated run with `pi-accept.sh` |
 
-Research notes behind some of the decisions — decoding collapse, provider throughput, truncation — are in `docs/RESEARCH-*.md` and `docs/DESIGN-*.md` (in Russian).
+Research notes behind some of the decisions — decoding collapse, provider throughput, truncation — live outside this repository, in the agents home: `~/.agents/docs/LLM/RESEARCH-*.md` and `~/.agents/docs/LLM/DESIGN-*.md`, with their raw data in `~/.agents/docs/LLM/data/` (in Russian).
 
 ## How it works
 

@@ -23,9 +23,11 @@ BIN_DIR     ?= $(HOME)/.local/bin
 PI          ?= $(BIN_DIR)/pia
 PI_SANDBOX  ?= $(HOME)/.claude/pi/sandbox
 SANDBOX_DIR := $(ROOT)/plugins/$(PLUGIN)/sandbox
+# `$(PI)` above is `pia`, the wrapper around pi — what gets updated is pi itself.
+PI_CLI      ?= pi
 
 .DEFAULT_GOAL := help
-.PHONY: help install update check-marketplace update-cc update-pi uninstall reinstall validate test status link install-pia-example
+.PHONY: help install update check-marketplace update-cc update-pi pi-refresh uninstall reinstall validate test status link install-pia-example
 
 help: ## List the targets
 	@awk 'BEGIN{FS=":.*##"} /^[a-z-]+:.*##/ {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -142,6 +144,20 @@ update-pi: ## pi only: check that the pi side runs THIS checkout, not another on
 			echo "  (rebuild with: PI_REBUILD=1 make update-pi)"; \
 		fi; \
 	fi
+
+# The whole pi chain in one command: `pi update --all` bumps the CLI itself and
+# every installed package (the extensions), and the sandbox images are rebuilt
+# afterwards because an image freezes the version it was built against — the
+# build passes the host's own `pi --version` as `PI_VERSION` (see the base
+# Dockerfile). Updating pi after the rebuild would just re-create the drift this
+# target exists to close.
+#
+# A rebuild is minutes and gigabytes, which is why `update` stays check-only
+# (see update-pi); this is the explicit opt-in that also rebuilds.
+pi-refresh: ## pi: update pi and its extensions, then rebuild the sandbox images
+	$(PI_CLI) update --all
+	@echo "pi-refresh: pi $$($(PI_CLI) --version 2>/dev/null || echo '?')"
+	@$(MAKE) --no-print-directory update-pi PI_REBUILD=1
 
 uninstall: ## Remove the plugin and unregister the marketplace
 	-$(CLAUDE) plugin uninstall $(PLUGIN)@$(MARKETPLACE) -y

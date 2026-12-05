@@ -15,7 +15,7 @@ FROM ${NODE_IMAGE}
 # version of the host's own pi as a build arg, so the container normally runs
 # exactly what the host runs. The default is what a plain `docker build -f` gets,
 # and that is the case worth keeping reproducible.
-ARG PI_VERSION=0.85.1
+ARG PI_VERSION=1.5.2
 
 # The LSP adapter is baked in rather than fetched per run: the agent directory
 # is a volume, so an `npm:` extension would be downloaded again on every fresh

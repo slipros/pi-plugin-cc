@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
-import { BUILT_IN_CONFIG, mergeConfigLayer, resolveRunSettings } from "../plugins/pi/scripts/lib/config.mjs";
+import {
+  BUILT_IN_CONFIG,
+  loadConfig,
+  mergeConfigLayer,
+  resolveRunSettings,
+  userConfigDir
+} from "../plugins/pi/scripts/lib/config.mjs";
 
 const CONFIG = {
   ...BUILT_IN_CONFIG,
@@ -323,4 +332,33 @@ test("a repeated docker flag survives the merge instead of being deduplicated", 
     "--security-opt",
     "systempaths=unconfined"
   ]);
+});
+
+test("loadConfig respects PI_CONFIG_DIR and never double-loads when project and user paths match", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-config-test-"));
+  const prev = process.env.PI_CONFIG_DIR;
+  try {
+    const piaDir = path.join(tmp, ".pia");
+    fs.mkdirSync(piaDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piaDir, "config.json"),
+      JSON.stringify({
+        gitProxy: { "git.example.test": { user: "u", tokenCommand: "echo tok" } }
+      }),
+      "utf8"
+    );
+    process.env.PI_CONFIG_DIR = piaDir;
+    assert.equal(userConfigDir(), piaDir);
+    const loaded = loadConfig(tmp);
+    assert.equal(loaded.sources.length, 1);
+    assert.deepEqual(loaded.warnings, []);
+    assert.equal(loaded.config.gitProxy["git.example.test"].tokenCommand, "echo tok");
+  } finally {
+    if (prev === undefined) {
+      delete process.env.PI_CONFIG_DIR;
+    } else {
+      process.env.PI_CONFIG_DIR = prev;
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

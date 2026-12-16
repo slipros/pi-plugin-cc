@@ -92,7 +92,7 @@ test("the built-in prompt is what a name resolves to when nothing shadows it", (
 
 test("a project prompt shadows the built-in one of the same name", () => {
   withWorkspace((workspaceRoot) => {
-    writeFile(workspaceRoot, ".claude/pi/prompts/reviewer.md", "project reviewer");
+    writeFile(workspaceRoot, ".pia/prompts/reviewer.md", "project reviewer");
     const resolved = resolvePromptValue("reviewer", { workspaceRoot, pluginRoot: PLUGIN_ROOT });
     assert.equal(resolved.text, "project reviewer");
   });
@@ -131,7 +131,7 @@ test("a multi-word value is prompt text, never a name lookup", () => {
 
 test("the project SYSTEM.md is used when nothing is configured", () => {
   withWorkspace((workspaceRoot) => {
-    writeFile(workspaceRoot, ".claude/pi/SYSTEM.md", "workspace system prompt");
+    writeFile(workspaceRoot, ".pia/SYSTEM.md", "workspace system prompt");
     const built = buildSystemPrompt({
       pluginRoot: PLUGIN_ROOT,
       workspaceRoot,
@@ -143,7 +143,7 @@ test("the project SYSTEM.md is used when nothing is configured", () => {
 
 test("an explicit prompt wins over the project SYSTEM.md", () => {
   withWorkspace((workspaceRoot) => {
-    writeFile(workspaceRoot, ".claude/pi/SYSTEM.md", "workspace system prompt");
+    writeFile(workspaceRoot, ".pia/SYSTEM.md", "workspace system prompt");
     const built = buildSystemPrompt({
       pluginRoot: PLUGIN_ROOT,
       workspaceRoot,
@@ -156,7 +156,7 @@ test("an explicit prompt wins over the project SYSTEM.md", () => {
 test("APPEND_SYSTEM.md stacks on top of a named prompt", () => {
   withWorkspace((workspaceRoot) => {
     withEmptyHome((homeDir) => {
-      writeFile(workspaceRoot, ".claude/pi/APPEND_SYSTEM.md", "always answer in Russian");
+      writeFile(workspaceRoot, ".pia/APPEND_SYSTEM.md", "always answer in Russian");
       const built = buildSystemPrompt({
         pluginRoot: PLUGIN_ROOT,
         workspaceRoot,
@@ -176,18 +176,18 @@ test("APPEND_SYSTEM.md stacks on top of a named prompt", () => {
 test("a home prompt shadows the built-in one, and a project prompt shadows both", () => {
   withWorkspace((workspaceRoot) => {
     withEmptyHome((homeDir) => {
-      fs.mkdirSync(path.join(homeDir, ".claude/pi/prompts"), { recursive: true });
-      fs.writeFileSync(path.join(homeDir, ".claude/pi/prompts/explorer.md"), "home explorer", "utf8");
+      fs.mkdirSync(path.join(homeDir, ".config/pia/prompts"), { recursive: true });
+      fs.writeFileSync(path.join(homeDir, ".config/pia/prompts/explorer.md"), "home explorer", "utf8");
 
       const fromHome = resolvePromptValue("explorer", { workspaceRoot, pluginRoot: PLUGIN_ROOT, homeDir });
       assert.equal(fromHome.text, "home explorer", "домашний слой перекрывает плагинный");
 
-      writeFile(workspaceRoot, ".claude/pi/prompts/explorer.md", "project explorer");
+      writeFile(workspaceRoot, ".pia/prompts/explorer.md", "project explorer");
       const fromProject = resolvePromptValue("explorer", { workspaceRoot, pluginRoot: PLUGIN_ROOT, homeDir });
       assert.equal(fromProject.text, "project explorer", "проектный слой перекрывает домашний");
 
       const names = listNamedPrompts(PLUGIN_ROOT, workspaceRoot, homeDir);
-      assert.equal(names.get("explorer"), path.join(workspaceRoot, ".claude/pi/prompts/explorer.md"));
+      assert.equal(names.get("explorer"), path.join(workspaceRoot, ".pia/prompts/explorer.md"));
     });
   });
 });
@@ -197,8 +197,8 @@ test("a home prompt shadows the built-in one, and a project prompt shadows both"
 test("the list in the error respects the home directory it was given", () => {
   withWorkspace((workspaceRoot) => {
     withEmptyHome((homeDir) => {
-      fs.mkdirSync(path.join(homeDir, ".claude/pi/prompts"), { recursive: true });
-      fs.writeFileSync(path.join(homeDir, ".claude/pi/prompts/homely.md"), "home only", "utf8");
+      fs.mkdirSync(path.join(homeDir, ".config/pia/prompts"), { recursive: true });
+      fs.writeFileSync(path.join(homeDir, ".config/pia/prompts/homely.md"), "home only", "utf8");
       assert.throws(
         () => resolvePromptValue("wizard", { workspaceRoot, pluginRoot: PLUGIN_ROOT, homeDir }),
         /No system prompt named "wizard".*homely/s

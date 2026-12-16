@@ -100,7 +100,7 @@ export function renderSetupReport(report) {
 export function presetLines(presets, capabilities = {}, limits = {}) {
   const names = Object.keys(presets ?? {});
   if (!names.length) {
-    return ["- none configured (add a `presets` block to `.claude/pi/config.json`)"];
+    return ["- none configured (add a `presets` block to `~/.config/pia/config.json` or `.pia/config.json`)"];
   }
   return names.map((name) => {
     const preset = presets[name] ?? {};

@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { projectConfigDir, userConfigDir } from "./config.mjs";
+
 /**
  * System-prompt resolution for delegated pi agents.
  *
@@ -62,8 +64,8 @@ function readFileIfExists(filePath) {
  */
 export function promptSearchPath(pluginRoot, workspaceRoot, homeDir = os.homedir()) {
   return [
-    path.join(workspaceRoot, ".claude", "pi", "prompts"),
-    path.join(homeDir, ".claude", "pi", "prompts"),
+    path.join(projectConfigDir(workspaceRoot), "prompts"),
+    path.join(userConfigDir(homeDir), "prompts"),
     path.join(pluginRoot, "prompts", "system")
   ];
 }
@@ -137,7 +139,7 @@ export function resolvePromptValue(value, { workspaceRoot, pluginRoot = null, la
     const available = [...listNamedPrompts(pluginRoot, workspaceRoot, homeDir).keys()].sort();
     throw new Error(
       `No system prompt named "${trimmed}". Available: ${available.join(", ") || "none"}. ` +
-        `Pass inline text, @path/to/file.md, or add .claude/pi/prompts/${trimmed}.md.`
+        `Pass inline text, @path/to/file.md, or add .pia/prompts/${trimmed}.md.`
     );
   }
 
@@ -166,7 +168,7 @@ export function buildSystemPrompt({ pluginRoot, workspaceRoot, settings, homeDir
           : "system prompt: inline text"
     );
   } else {
-    const projectSystem = readFileIfExists(path.join(workspaceRoot, ".claude", "pi", "SYSTEM.md"));
+    const projectSystem = readFileIfExists(path.join(projectConfigDir(workspaceRoot), "SYSTEM.md"));
     if (projectSystem) {
       systemPrompt = projectSystem.text;
       sources.push(`system prompt: ${projectSystem.source}`);
@@ -187,7 +189,7 @@ export function buildSystemPrompt({ pluginRoot, workspaceRoot, settings, homeDir
     }
   }
 
-  const projectAppend = readFileIfExists(path.join(workspaceRoot, ".claude", "pi", "APPEND_SYSTEM.md"));
+  const projectAppend = readFileIfExists(path.join(projectConfigDir(workspaceRoot), "APPEND_SYSTEM.md"));
   if (projectAppend) {
     appends.push(projectAppend.text);
     sources.push(`append: ${projectAppend.source}`);

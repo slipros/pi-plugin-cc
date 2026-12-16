@@ -417,7 +417,7 @@ function usage() {
     "  --model <id>            model id or pattern (provider/model[:thinking])",
     "  --provider <name>       provider name",
     "  --thinking <level>      off|minimal|low|medium|high|xhigh|max",
-    "  --preset <name>         preset from .claude/pi/config.json",
+    "  --preset <name>         preset from ~/.config/pia/config.json or .pia/config.json",
     "  --system-prompt <v>     stored prompt name (reviewer, fixer, …), @path/to.md, or inline text",
     "  --append-system-prompt  additive prompt text or file (repeatable)",
     "  --read-only             restrict pi to reading: read, grep, find, ls + LSP navigation",
@@ -461,8 +461,8 @@ function usage() {
     "                          host path resolves against the workspace.",
     "",
     "Images: a profile may name its own `image` and `dockerfile`. Dockerfiles are",
-    "looked up as <name>.Dockerfile in <workspace>/.claude/pi/sandbox, then",
-    "~/.claude/pi/sandbox, then the plugin's own — so a user copy survives plugin",
+    "looked up as <name>.Dockerfile in <workspace>/.pia/sandbox, then",
+    "~/.config/pia/sandbox, then the plugin's own — so a user copy survives plugin",
     "updates. `sandbox build <name>` builds one, `--all` builds every one the",
     "config knows about."
   ].join("\n");
@@ -861,6 +861,7 @@ function detachBackgroundRun({ kind, workspaceRoot, jobId, title, prompt, settin
 
   // A record exists before the child writes its own, so `status` can answer
   // even in the seconds between the handoff and the first tracked update.
+  // Avoid clobbering if the fast child already transitioned the job out of pending.
   const job = createJobRecord({
     id: jobId,
     kind,
@@ -872,12 +873,15 @@ function detachBackgroundRun({ kind, workspaceRoot, jobId, title, prompt, settin
     sandbox: settings.sandboxLabel,
     background: true,
     detached: true,
-    pid: child.pid,
+    pid: child.pid ?? null,
     status: "pending",
     createdAt: nowIso()
   });
-  writeJobFile(workspaceRoot, jobId, job);
-  upsertJob(workspaceRoot, job);
+  const existing = readStoredJob(job);
+  if (!existing || existing.status === "pending") {
+    writeJobFile(workspaceRoot, jobId, job);
+    upsertJob(workspaceRoot, job);
+  }
 
   process.stdout.write(renderBackgroundStart({ job, settings, detachedLog }));
   return true;
@@ -2188,7 +2192,7 @@ async function commandEvents(argv, workspaceRoot) {
   }
 
   if (!flags.follow) {
-    const rows = history.events.filter(belongsHere).slice(-tailCount);
+    const rows = tailCount === 0 ? [] : history.events.filter(belongsHere).slice(-tailCount);
     if (!rows.length && !flags.json) {
       process.stdout.write(
         owner && history.events.length
@@ -2251,7 +2255,6 @@ async function commandEvents(argv, workspaceRoot) {
       for (const event of orphanEvents(jobs, seen)) {
         seen.add(eventKey(event));
         recordFleetEvent(event);
-        cursor = readFleetEvents({ from: cursor }).nextLine;
         if (belongsHere(event)) {
           write(event);
         }
@@ -2328,7 +2331,7 @@ async function commandWait(argv, workspaceRoot) {
     }
   }
 
-  const ids = targetsOf(jobs);
+  const ids = [...new Set(targetsOf(jobs))];
   let waited = [];
   let timedOut = false;
   for (;;) {

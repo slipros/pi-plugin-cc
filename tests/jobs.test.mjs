@@ -351,7 +351,7 @@ test("a failed or cancelled run keeps its own phase, truncation or not", async (
     }));
     const cancelledRecord = JSON.parse(fs.readFileSync(resolveJobFile(workspaceRoot, "pi-cancelled"), "utf8"));
     assert.equal(cancelledRecord.status, "cancelled");
-    assert.equal(cancelledRecord.phase, "failed");
+    assert.equal(cancelledRecord.phase, "cancelled");
   });
 });
 

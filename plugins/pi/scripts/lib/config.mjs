@@ -14,8 +14,8 @@ import { DEFAULT_CACHE_TTL } from "./sessions.mjs";
  *
  * Layering, lowest priority first:
  *   1. built-in defaults below
- *   2. user config    ~/.claude/pi/config.json
- *   3. project config <workspace>/.claude/pi/config.json
+ *   2. user config    ~/.config/pia/config.json (or $PI_CONFIG_DIR/config.json)
+ *   3. project config <workspace>/.pia/config.json
  *   4. command line flags (applied by the caller)
  *
  * Layers merge field by field, so a project can tune one detail of a global
@@ -23,8 +23,10 @@ import { DEFAULT_CACHE_TTL } from "./sessions.mjs";
  * `mergeConfigLayer` for what "tune" means per field type.
  */
 
-export const USER_CONFIG_RELATIVE = path.join(".claude", "pi", "config.json");
-export const PROJECT_CONFIG_RELATIVE = path.join(".claude", "pi", "config.json");
+export const USER_CONFIG_DIR_RELATIVE = path.join(".config", "pia");
+export const PROJECT_CONFIG_DIR_RELATIVE = ".pia";
+export const USER_CONFIG_RELATIVE = path.join(USER_CONFIG_DIR_RELATIVE, "config.json");
+export const PROJECT_CONFIG_RELATIVE = path.join(PROJECT_CONFIG_DIR_RELATIVE, "config.json");
 
 const BUILT_IN = {
   defaults: {
@@ -62,12 +64,24 @@ const BUILT_IN = {
   }
 };
 
+export function userConfigDir(homeDir = os.homedir()) {
+  const override = process.env.PI_CONFIG_DIR?.trim();
+  if (override) {
+    return path.resolve(override.replace(/^~(?=\/|$)/, homeDir));
+  }
+  return path.join(homeDir, USER_CONFIG_DIR_RELATIVE);
+}
+
+export function projectConfigDir(workspaceRoot) {
+  return path.join(workspaceRoot, PROJECT_CONFIG_DIR_RELATIVE);
+}
+
 export function userConfigPath() {
-  return path.join(os.homedir(), USER_CONFIG_RELATIVE);
+  return path.join(userConfigDir(), "config.json");
 }
 
 export function projectConfigPath(workspaceRoot) {
-  return path.join(workspaceRoot, PROJECT_CONFIG_RELATIVE);
+  return path.join(projectConfigDir(workspaceRoot), "config.json");
 }
 
 function readJsonFile(filePath) {
@@ -433,25 +447,29 @@ export function loadConfig(workspaceRoot) {
   const warnings = [];
   let config = BUILT_IN;
 
-  const user = readJsonFile(userConfigPath());
+  const userPath = userConfigPath();
+  const user = readJsonFile(userPath);
   if (user.error) {
     errors.push(user.error);
   }
   if (user.value) {
-    sources.push(userConfigPath());
+    sources.push(userPath);
     config = mergeConfigLayer(config, user.value);
   }
 
   const trusted = isTrustedWorkspace(user.value, workspaceRoot);
 
-  const project = readJsonFile(projectConfigPath(workspaceRoot));
-  if (project.error) {
-    errors.push(project.error);
-  }
-  if (project.value) {
-    sources.push(projectConfigPath(workspaceRoot));
-    const layer = trusted ? stripHostExecution(project.value, warnings) : sanitizeProjectLayer(project.value, warnings);
-    config = mergeConfigLayer(config, layer);
+  const projPath = projectConfigPath(workspaceRoot);
+  if (path.resolve(projPath) !== path.resolve(userPath)) {
+    const project = readJsonFile(projPath);
+    if (project.error) {
+      errors.push(project.error);
+    }
+    if (project.value) {
+      sources.push(projPath);
+      const layer = trusted ? stripHostExecution(project.value, warnings) : sanitizeProjectLayer(project.value, warnings);
+      config = mergeConfigLayer(config, layer);
+    }
   }
 
   return { config, sources, errors, warnings };

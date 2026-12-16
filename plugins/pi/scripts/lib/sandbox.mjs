@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import { concatAdditive } from "./config.mjs";
+import { concatAdditive, projectConfigDir, userConfigDir } from "./config.mjs";
 import { activeGitProxy, gitProxyConfig } from "./git-proxy.mjs";
 import { binaryAvailable, runCommand } from "./process.mjs";
 
@@ -1461,8 +1461,8 @@ function safeDockerfile(name, workspaceRoot) {
 
 export function dockerfileSearchPath(workspaceRoot = null) {
   return [
-    workspaceRoot ? path.join(workspaceRoot, ".claude", "pi", "sandbox") : null,
-    path.join(os.homedir(), ".claude", "pi", "sandbox"),
+    workspaceRoot ? path.join(projectConfigDir(workspaceRoot), "sandbox") : null,
+    path.join(userConfigDir(), "sandbox"),
     path.resolve(fileURLToPath(new URL("../../sandbox", import.meta.url)))
   ].filter(Boolean);
 }

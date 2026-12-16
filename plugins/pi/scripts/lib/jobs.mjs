@@ -420,7 +420,7 @@ export async function runTrackedJob(job, runner) {
     const record = {
       ...running,
       status,
-      phase: status === "completed" ? (truncated ? "truncated" : "done") : "failed",
+      phase: status === "completed" ? (truncated ? "truncated" : "done") : status === "cancelled" ? "cancelled" : "failed",
       pid: null,
       completedAt,
       sessionId: execution.sessionId ?? null,

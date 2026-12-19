@@ -188,13 +188,14 @@ export async function runPiRpcTurn({
       if (git.blocked) parts.push(`${git.blocked} push/dumb-http request(s) refused`);
       if (git.rejected) parts.push(`${git.rejected} request(s) with a wrong run token`);
       onProgress?.({ phase: "working", message: `Git proxy blocked ${parts.join(", ")}.` });
-      const trace = resolveTraceContext(jobId);
+      const trace = resolveTraceContext(jobId, env);
       emitWorkflowSpan({
         component: "git_proxy",
         op: "summary",
         status: "blocked",
         traceId: trace.traceId,
         parentSpanId: trace.parentSpanId,
+        env,
         attrs: { job_id: jobId || "", blocked: git.blocked, rejected: git.rejected }
       });
     }
@@ -235,9 +236,10 @@ export async function runPiRpcTurn({
 
     report({ phase: "starting", message: `Running ${launch.command} ${redactArgs(launch.args)}` });
 
+    const childEnv = jobId ? { ...env, PI_JOB_ID: String(jobId) } : env;
     const child = spawn(launch.command, launch.args, {
       cwd,
-      env,
+      env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32"
     });

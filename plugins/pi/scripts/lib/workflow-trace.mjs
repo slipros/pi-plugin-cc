@@ -56,6 +56,9 @@ export function emitWorkflowSpan({
   traceId = null,
   spanId = null,
   parentSpanId = "",
+  sessionId = "",
+  runId = "",
+  traceEnv = "",
   epic = "",
   taskId = "",
   repo = "",
@@ -71,19 +74,40 @@ export function emitWorkflowSpan({
     const now = new Date();
     const month = now.toISOString().slice(0, 7);
     const cleanError = redactSecrets(safeString(error)).slice(0, 500);
+    const rawTraceEnv = safeString(traceEnv || env?.WORKFLOW_TRACE_ENV).trim().toLowerCase();
+    const resolvedEnv =
+      rawTraceEnv === "test" || rawTraceEnv === "prod"
+        ? rawTraceEnv
+        : env?.NODE_TEST_CONTEXT
+          ? "test"
+          : "prod";
+    const rawSessionId =
+      safeString(sessionId).trim()
+      || safeString(env?.WORKFLOW_SESSION_ID).trim()
+      || (safeString(env?.ANTIGRAVITY_CONVERSATION_ID).trim() ? `agy:${safeString(env.ANTIGRAVITY_CONVERSATION_ID).trim()}` : "");
+    const resolvedSessionId = redactSecrets(rawSessionId).slice(0, 80);
+    const attrJobId = safeString(attrs?.job_id || attrs?.pi_job_id).trim();
+    const rawRunId =
+      safeString(runId).trim()
+      || (attrJobId ? (attrJobId.includes(":") ? attrJobId : `pi:${attrJobId}`) : "")
+      || resolvedSessionId;
+    const resolvedRunId = redactSecrets(rawRunId).slice(0, 80);
     const record = {
       v: 1,
       ts: now.toISOString(),
-      trace_id: safeString(traceId) || defaultTraceId(null, env),
-      span_id: safeString(spanId) || randomSpanId(),
-      parent_span_id: safeString(parentSpanId) || safeString(env?.WORKFLOW_PARENT_SPAN_ID),
+      trace_id: redactSecrets(safeString(traceId).trim() || defaultTraceId(null, env)).slice(0, 64),
+      span_id: safeString(spanId).trim() || randomSpanId(),
+      parent_span_id: redactSecrets(safeString(parentSpanId).trim() || safeString(env?.WORKFLOW_PARENT_SPAN_ID).trim()).slice(0, 64),
       component: safeString(component),
       op: safeString(op),
       status: safeString(status),
       duration_ms: Math.max(0, Math.round(Number(durationMs) || 0)),
-      epic: safeString(epic || env?.WORKFLOW_EPIC),
-      task_id: safeString(taskId || env?.WORKFLOW_TASK_ID),
-      repo: safeString(repo || env?.WORKFLOW_REPO),
+      env: resolvedEnv,
+      session_id: resolvedSessionId || resolvedRunId,
+      run_id: resolvedRunId,
+      epic: redactSecrets(safeString(epic || env?.WORKFLOW_TRACE_EPIC || env?.WORKFLOW_EPIC).trim()).slice(0, 96),
+      task_id: redactSecrets(safeString(taskId || env?.WORKFLOW_TRACE_TASK_ID || env?.WORKFLOW_TASK_ID).trim()).slice(0, 64),
+      repo: redactSecrets(safeString(repo || env?.WORKFLOW_TRACE_REPO || env?.WORKFLOW_REPO).trim()).slice(0, 96),
       model: safeString(model),
       error: cleanError,
       attrs: attrs && typeof attrs === "object" ? attrs : {}

@@ -19,6 +19,7 @@ const PATTERNS = [
   [/\b(xox[baprs]-[A-Za-z0-9-]{10,})/g, "<redacted token>"],
   [/\b(AKIA[0-9A-Z]{16})\b/g, "<redacted key id>"],
   [/\b(AIza[0-9A-Za-z_-]{20,})/g, "<redacted key>"],
+  [/\b(pss_[A-Za-z0-9:_-]{16,})/g, "<redacted token>"],
   // A JWT: three base64url segments, the first of which decodes to a header.
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "<redacted jwt>"],
   // `Authorization: Bearer …`, whatever the token looks like.

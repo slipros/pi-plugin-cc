@@ -573,7 +573,21 @@ function startEgressRelay({ network, alias = DEFAULT_EGRESS_ALIAS, targetPort, i
   const relayScript = `
 const fs = require("node:fs");
 const net = require("node:net");
-const bindIp = process.env.RELAY_BIND_IP;
+const os = require("node:os");
+function pickInternalIp() {
+  const ifaces = os.networkInterfaces();
+  // bridge is attached on create (eth0); the per-run internal network is
+  // attached via "docker network connect" (eth1). Never rely on "hostname -i"
+  // ordering, which can pick eth0 and cause ECONNREFUSED on the internal IP.
+  for (const [name, addrs] of Object.entries(ifaces)) {
+    if (name === "lo" || name === "eth0") continue;
+    const v4 = (addrs || []).find((a) => a.family === "IPv4" && !a.internal);
+    if (v4) return v4.address;
+  }
+  return "";
+}
+const bindIp = pickInternalIp();
+if (!bindIp) { console.error("internal network interface not found"); process.exit(1); }
 const server = net.createServer((client) => {
   const upstream = net.connect(${targetPort}, "host.docker.internal");
   client.setTimeout(${LOCAL_TUNNEL_TIMEOUT_MS}, () => client.destroy());
@@ -616,7 +630,7 @@ process.on("SIGTERM", () => process.exit(0));
       "sh",
       image,
       "-c",
-      `RELAY_BIND_IP="$(hostname -i | tr ' ' '\\n' | tail -n 1)" node -e '${relayScript.replace(/'/g, "'\\''")}'`
+      `node -e '${relayScript.replace(/'/g, "'\\''")}'`
     ],
     { encoding: "utf8" }
   );
@@ -636,6 +650,30 @@ process.on("SIGTERM", () => process.exit(0));
   if (start.status !== 0) {
     spawnSync("docker", ["rm", "-f", containerName], { stdio: "ignore" });
     throw new Error(`Failed to start egress relay container: ${start.stderr?.trim() || start.stdout?.trim()}`);
+  }
+  // Wait for the relay server to actually bind and write /tmp/relay.ready so
+  // the agent container never races the relay with ECONNREFUSED on first call.
+  const readyDeadline = Date.now() + 5000;
+  let relayReady = false;
+  while (Date.now() < readyDeadline) {
+    const probe = spawnSync("docker", ["exec", containerName, "test", "-f", "/tmp/relay.ready"], {
+      stdio: "ignore"
+    });
+    if (probe.status === 0) {
+      relayReady = true;
+      break;
+    }
+    const state = spawnSync("docker", ["inspect", "-f", "{{.State.Running}}", containerName], {
+      encoding: "utf8"
+    });
+    if (state.status !== 0 || state.stdout.trim() !== "true") {
+      break;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  if (!relayReady) {
+    spawnSync("docker", ["rm", "-f", containerName], { stdio: "ignore" });
+    throw new Error(`Egress relay container ${containerName} failed to become ready on port ${DEFAULT_EGRESS_PORT}`);
   }
   return {
     containerName,

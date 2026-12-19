@@ -33,6 +33,7 @@ import { openEgressProxy, withEgressProxy } from "./egress-proxy.mjs";
 import { openGitProxy, withGitProxy } from "./git-proxy.mjs";
 import { settleProxyPorts } from "./proxy-bind.mjs";
 import { classifyFirstError, emitWorkflowSpan, resolveTraceContext } from "./workflow-trace.mjs";
+import { flushHookTraceBridge } from "./hook-trace-bridge.mjs";
 import { awaitSandboxSlot, isSandboxed, removeSandboxContainer, resolveLaunch } from "./sandbox.mjs";
 
 import { summarizeAgentWork } from "./agent-work.mjs";
@@ -224,6 +225,7 @@ export async function runPiRpcTurn({
   const runTurn = async () => {
     const slot = await awaitSandboxSlot(sandbox, { timeoutMs, onProgress });
     const launch = resolveLaunch({ sandbox, binary: PI_BINARY, piArgs, cwd, jobId, env });
+    try {
     const state = createTurnState();
     const report = (event) => {
       if (event && onProgress) {
@@ -809,6 +811,9 @@ export async function runPiRpcTurn({
       containerName: launch.containerName,
       command: `${launch.command} ${redactArgs(launch.args)}`
     };
+    } finally {
+      flushHookTraceBridge(launch.hookTraceBridge, { jobId, cwd, env });
+    }
   };
 
   const runStartedAt = Date.now();

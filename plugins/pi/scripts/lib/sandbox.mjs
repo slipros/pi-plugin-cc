@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { concatAdditive, projectConfigDir, userConfigDir } from "./config.mjs";
 import { activeGitProxy, gitProxyConfig } from "./git-proxy.mjs";
+import { prepareHookTraceBridge } from "./hook-trace-bridge.mjs";
 import { binaryAvailable, runCommand } from "./process.mjs";
 
 /**
@@ -485,7 +486,8 @@ export function buildDockerRunArgs({
   containerName = null,
   identity = currentIdentity(),
   homeDir = os.homedir(),
-  env = process.env
+  env = process.env,
+  hookTraceBridge = null
 } = {}) {
   // --init reaps whatever the agent spawns; -i without -t keeps stdin a pipe,
   // which is what the JSONL control channel needs.
@@ -545,6 +547,10 @@ export function buildDockerRunArgs({
 
   const workdir = containerWorkdir(cwd);
   args.push("-v", `${cwd}:${workdir}`, "-w", workdir);
+
+  if (hookTraceBridge?.mount && hookTraceBridge?.envEntry) {
+    args.push("-e", hookTraceBridge.envEntry, "-v", hookTraceBridge.mount);
+  }
 
   if (sandbox.protectVenvs !== false) {
     const declared = new Set((sandbox.mounts ?? []).map((mount) => parseMount(mount).target));
@@ -1029,10 +1035,12 @@ export function resolveLaunch({ sandbox, binary, piArgs, cwd, jobId = null, env 
     return { command: binary, args: piArgs, containerName: null };
   }
   const containerName = jobId ? containerNameForJob(jobId, sandbox?.profileName ?? null) : null;
+  const hookTraceBridge = prepareHookTraceBridge({ jobId, env });
   return {
     command: "docker",
-    args: buildDockerRunArgs({ sandbox, piArgs, cwd, containerName, env }),
-    containerName
+    args: buildDockerRunArgs({ sandbox, piArgs, cwd, containerName, env, hookTraceBridge }),
+    containerName,
+    hookTraceBridge
   };
 }
 

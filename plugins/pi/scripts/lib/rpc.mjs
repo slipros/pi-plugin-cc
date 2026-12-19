@@ -32,7 +32,7 @@ import { MASKED_MODEL, MASKED_PROVIDER, startCredentialProxy } from "./credentia
 import { openEgressProxy, withEgressProxy } from "./egress-proxy.mjs";
 import { openGitProxy, withGitProxy } from "./git-proxy.mjs";
 import { settleProxyPorts } from "./proxy-bind.mjs";
-import { emitWorkflowSpan, resolveTraceContext } from "./workflow-trace.mjs";
+import { classifyFirstError, emitWorkflowSpan, resolveTraceContext } from "./workflow-trace.mjs";
 import { awaitSandboxSlot, isSandboxed, removeSandboxContainer, resolveLaunch } from "./sandbox.mjs";
 
 import { summarizeAgentWork } from "./agent-work.mjs";
@@ -143,6 +143,7 @@ export async function runPiRpcTurn({
   // Credentials stay on the host: the container gets a token for a proxy that
   // lives exactly as long as this run. Falls back to the previous behaviour for
   // providers whose endpoint cannot be resolved.
+  const requestedModel = options.model || "";
   const proxy = await openCredentialProxy(sandbox, onProgress, options.model ?? null, jobId);
   if (proxy) {
     sandbox = {
@@ -810,9 +811,42 @@ export async function runPiRpcTurn({
     };
   };
 
+  const runStartedAt = Date.now();
+  const runTrace = resolveTraceContext(jobId, env);
+  let runOutcome = null;
+  let runThrown = "";
+  let runDidThrow = false;
   try {
-    return await runTurn();
+    runOutcome = await runTurn();
+    return runOutcome;
+  } catch (error) {
+    runDidThrow = true;
+    runThrown = error instanceof Error ? error.message : String(error);
+    throw error;
   } finally {
+    const errList = runDidThrow ? [runThrown] : (runOutcome?.errors ?? []);
+    const firstErr = errList[0] || "";
+    const failed = runDidThrow || (runOutcome?.exitStatus ?? 1) !== 0;
+    const realModel = runOutcome?.model || (proxy?.realModel ? `${proxyProviderOf(sandbox)}/${proxy.realModel}` : requestedModel);
+    emitWorkflowSpan({
+      component: "pi_run",
+      op: "run",
+      status: failed ? "error" : "ok",
+      durationMs: Date.now() - runStartedAt,
+      traceId: runTrace.traceId,
+      parentSpanId: runTrace.parentSpanId,
+      model: realModel,
+      error: firstErr,
+      env,
+      attrs: {
+        job_id: jobId || "",
+        mode: "rpc",
+        turns: runOutcome?.turns ?? 0,
+        recovered_truncations: runOutcome?.recoveredTruncations ?? 0,
+        error_count: runDidThrow ? Math.max(1, runOutcome?.errors?.length ?? 0) : (runOutcome?.errors?.length ?? 0),
+        error_kind: failed ? classifyFirstError(errList, "agent_error") : "ok"
+      }
+    });
     await closeProxies();
   }
 }

@@ -9,6 +9,7 @@ import { runCommand } from "./process.mjs";
 import { PROXY_BIND_ADDRESS } from "./proxy-bind.mjs";
 import { createStreamMeter } from "./sse-meter.mjs";
 import { createRequestRecorder } from "./telemetry.mjs";
+import { classifyErrorKind, emitWorkflowSpan, resolveTraceContext } from "./workflow-trace.mjs";
 
 /**
  * Keeps provider credentials on the host while a sandboxed run talks to models.
@@ -601,6 +602,7 @@ export async function startCredentialProxy({
   }
 
   const recorder = createRequestRecorder(jobId);
+  const trace = resolveTraceContext(jobId);
   const token = `pi-run-${crypto.randomBytes(24).toString("hex")}`;
   // The container is told it is talking to a generic endpoint. Which model
   // actually answers is decided here, so an agent cannot quietly move itself to
@@ -685,19 +687,44 @@ export async function startCredentialProxy({
           ...extra
         });
       };
+      let errorSpanEmitted = false;
+      const emitErrorSpan = (attrs, errText, durationMs = Date.now() - startedAt) => {
+        if (errorSpanEmitted) {
+          return;
+        }
+        errorSpanEmitted = true;
+        emitWorkflowSpan({
+          component: "credential_proxy",
+          op: "upstream_error",
+          status: "error",
+          durationMs,
+          traceId: trace.traceId,
+          parentSpanId: trace.parentSpanId,
+          model: realModel || "",
+          error: errText,
+          attrs: { job_id: jobId || "", provider, ...attrs }
+        });
+      };
 
       const proxied = transport.request(
         target,
         { method: request.method, headers, timeout: UPSTREAM_TIMEOUT_MS },
         (upstreamResponse) => {
           const status = upstreamResponse.statusCode ?? 502;
+          const retryAfterMs = parseRetryAfter(upstreamResponse.headers["retry-after"]);
+          if (status === 429 || status >= 500) {
+            emitErrorSpan(
+              { http_status: status, retry_after_ms: retryAfterMs, error_kind: classifyErrorKind({ status }) },
+              `HTTP ${status}`
+            );
+          }
           if (measured) {
             measured.status = status;
             measured.ttfb_ms = Date.now() - startedAt;
             // A whitelist, never the headers themselves: `authorization` here is
             // the provider's real key. These three say how close the run is to a
             // rate limit before the first 429 arrives.
-            measured.retry_after_ms = parseRetryAfter(upstreamResponse.headers["retry-after"]);
+            measured.retry_after_ms = retryAfterMs;
             measured.rl_remaining = parseInteger(
               upstreamResponse.headers["x-ratelimit-remaining-requests"] ??
                 upstreamResponse.headers["x-ratelimit-remaining"] ??
@@ -747,17 +774,23 @@ export async function startCredentialProxy({
 
       proxied.on("timeout", () => {
         finish({ status: 0, error_kind: "timeout" });
+        emitErrorSpan({ error_kind: "upstream_timeout" }, "upstream timed out");
         proxied.destroy(new Error("upstream timed out"));
       });
       proxied.on("error", (error) => {
+        const errMsg = error?.message ?? String(error ?? "");
         // Which host refused the connection, and why, is the host's business:
         // said here, on the host side, where it can be acted on. The container
         // is told that the model could not be reached and nothing more — a
         // failing address is as good a name for the provider as its own.
-        onWarning?.(`Model request failed (${upstream.host}): ${error.message}`);
+        onWarning?.(`Model request failed (${upstream.host}): ${errMsg}`);
         // Status 0, not 502: the provider never answered, and folding a
         // transport failure into its error rate would be a lie about it.
         finish({ status: 0, error_kind: "transport" });
+        emitErrorSpan(
+          { error_kind: classifyErrorKind({ error: errMsg, fallback: "transport_error" }) },
+          errMsg
+        );
         if (!response.headersSent) {
           response.writeHead(502, { "content-type": "application/json" });
         }

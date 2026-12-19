@@ -7,6 +7,9 @@ import test from "node:test";
 
 import { credentialOf, resolveProviderEndpoint, startCredentialProxy } from "../plugins/pi/scripts/lib/credential-proxy.mjs";
 
+// Prevent unit tests from polluting the real ~/.gemini/state/workflow-traces/.
+process.env.WORKFLOW_TRACE = "0";
+
 /** A stand-in model host that reports what it was sent. */
 async function startUpstream() {
   const seen = [];

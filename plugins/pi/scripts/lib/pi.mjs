@@ -12,7 +12,7 @@ import { MASKED_MODEL, MASKED_PROVIDER, startCredentialProxy } from "./credentia
 import { openEgressProxy, withEgressProxy } from "./egress-proxy.mjs";
 import { openGitProxy, withGitProxy } from "./git-proxy.mjs";
 import { settleProxyPorts } from "./proxy-bind.mjs";
-import { emitWorkflowSpan, resolveTraceContext } from "./workflow-trace.mjs";
+import { classifyFirstError, emitWorkflowSpan, resolveTraceContext } from "./workflow-trace.mjs";
 import { awaitSandboxSlot, isSandboxed, removeSandboxContainer, resolveLaunch } from "./sandbox.mjs";
 
 import {
@@ -843,6 +843,7 @@ export async function runPiTurn({
   // Credentials stay on the host: the container gets a token for a proxy that
   // lives exactly as long as this run. Falls back to the previous behaviour for
   // providers whose endpoint cannot be resolved.
+  const requestedModel = options.model || "";
   const proxy = await openCredentialProxy(sandbox, onProgress, options.model ?? null, jobId);
   if (proxy) {
     sandbox = {
@@ -1147,9 +1148,15 @@ export async function runPiTurn({
   const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : null;
   const remainingMs = () => (deadline === null ? 0 : deadline - Date.now());
 
+  const runStartedAt = Date.now();
+  const runTrace = resolveTraceContext(jobId, env);
+  let runResult = null;
+  let recovered = 0;
+  let runDidThrow = false;
+  let runThrown = "";
   try {
     let result = await runTurn({ turnTimeoutMs: timeoutMs });
-    let recovered = 0;
+    runResult = result;
     for (;;) {
       const decision = recoveryDecision({
         stopReason: finishReasonOf(result),
@@ -1181,9 +1188,37 @@ export async function runPiTurn({
         budgetBase: { usage: result.usage, turns: result.turns }
       });
       result = mergeRecoveredRun(result, next);
+      runResult = result;
     }
     return result;
+  } catch (error) {
+    runDidThrow = true;
+    runThrown = error instanceof Error ? error.message : String(error);
+    throw error;
   } finally {
+    const errList = runDidThrow ? [runThrown] : (runResult?.errors ?? []);
+    const firstErr = errList[0] || "";
+    const failed = runDidThrow || (runResult?.exitStatus ?? 0) !== 0 || Boolean(runResult?.errors?.length);
+    const realModel = runResult?.model || (proxy?.realModel ? `${proxyProviderOf(sandbox)}/${proxy.realModel}` : requestedModel);
+    emitWorkflowSpan({
+      component: "pi_run",
+      op: "run",
+      status: failed ? "error" : "ok",
+      durationMs: Date.now() - runStartedAt,
+      traceId: runTrace.traceId,
+      parentSpanId: runTrace.parentSpanId,
+      model: realModel,
+      error: firstErr,
+      env,
+      attrs: {
+        job_id: jobId || "",
+        mode: "oneshot",
+        turns: runResult?.turns ?? 0,
+        recovered_truncations: recovered,
+        error_count: runDidThrow ? Math.max(1, runResult?.errors?.length ?? 0) : (runResult?.errors?.length ?? 0),
+        error_kind: failed ? classifyFirstError(errList, "agent_error") : "ok"
+      }
+    });
     await closeProxies();
   }
 }

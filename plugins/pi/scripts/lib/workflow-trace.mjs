@@ -74,13 +74,21 @@ export function emitWorkflowSpan({
     const now = new Date();
     const month = now.toISOString().slice(0, 7);
     const cleanError = redactSecrets(safeString(error)).slice(0, 500);
+    const resolvedEpic = redactSecrets(safeString(epic || env?.WORKFLOW_TRACE_EPIC || env?.WORKFLOW_EPIC).trim()).slice(0, 96);
+    const resolvedTaskId = redactSecrets(safeString(taskId || env?.WORKFLOW_TRACE_TASK_ID || env?.WORKFLOW_TASK_ID).trim()).slice(0, 64);
+    const resolvedRepo = redactSecrets(safeString(repo || env?.WORKFLOW_TRACE_REPO || env?.WORKFLOW_REPO).trim()).slice(0, 96);
     const rawTraceEnv = safeString(traceEnv || env?.WORKFLOW_TRACE_ENV).trim().toLowerCase();
+    const isTestTarget =
+      resolvedEpic.startsWith("DRILL-")
+      || /^\/(?:tmp|var\/folders|private\/tmp)\//.test(resolvedRepo);
     const resolvedEnv =
-      rawTraceEnv === "test" || rawTraceEnv === "prod"
-        ? rawTraceEnv
-        : env?.NODE_TEST_CONTEXT
-          ? "test"
-          : "prod";
+      rawTraceEnv === "test" || isTestTarget
+        ? "test"
+        : rawTraceEnv === "prod"
+          ? "prod"
+          : env?.NODE_TEST_CONTEXT
+            ? "test"
+            : "prod";
     const rawSessionId =
       safeString(sessionId).trim()
       || safeString(env?.WORKFLOW_SESSION_ID).trim()
@@ -105,9 +113,9 @@ export function emitWorkflowSpan({
       env: resolvedEnv,
       session_id: resolvedSessionId || resolvedRunId,
       run_id: resolvedRunId,
-      epic: redactSecrets(safeString(epic || env?.WORKFLOW_TRACE_EPIC || env?.WORKFLOW_EPIC).trim()).slice(0, 96),
-      task_id: redactSecrets(safeString(taskId || env?.WORKFLOW_TRACE_TASK_ID || env?.WORKFLOW_TASK_ID).trim()).slice(0, 64),
-      repo: redactSecrets(safeString(repo || env?.WORKFLOW_TRACE_REPO || env?.WORKFLOW_REPO).trim()).slice(0, 96),
+      epic: resolvedEpic,
+      task_id: resolvedTaskId,
+      repo: resolvedRepo,
       model: safeString(model),
       error: cleanError,
       attrs: attrs && typeof attrs === "object" ? attrs : {}

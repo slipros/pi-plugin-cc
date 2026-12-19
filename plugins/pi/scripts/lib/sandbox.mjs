@@ -199,6 +199,10 @@ export function normalizeSandbox(value, profiles = {}, seen = new Set()) {
 
   const merged = { ...base, ...value, mode: "docker", profileName };
   delete merged.profile;
+  if (base.egress && typeof base.egress === "object" && !Array.isArray(base.egress) &&
+      value.egress && typeof value.egress === "object" && !Array.isArray(value.egress)) {
+    merged.egress = { ...base.egress, ...value.egress };
+  }
   // Equipment adds to the profile instead of replacing it, exactly as config
   // layers do: `{"profile": "go", "env": ["PI_HOOKS=…"]}` means "the go
   // toolchain plus this variable", not "the go toolchain minus its PATH".
@@ -490,9 +494,11 @@ export function buildDockerRunArgs({
     args.push("--label", `${LABEL}-profile=${sandbox.profileName}`);
   }
   const gitProxy = activeGitProxy(sandbox);
-  if (sandbox.credentialProxy || gitProxy) {
+  if ((sandbox.credentialProxy || gitProxy) && !sandbox.egressProxy) {
     // Both proxies listen on the host's loopback; this is the name that reaches
-    // it from inside on Linux, where it is not resolvable by default.
+    // it from inside on Linux, where it is not resolvable by default. When the
+    // egress proxy runs, the container sits on an `--internal` network and
+    // reaches both proxies through the egress relay instead.
     args.push("--add-host", "host.docker.internal:host-gateway");
   }
   if (sandbox.concurrencyGroup) {
@@ -635,8 +641,20 @@ export function buildDockerRunArgs({
     }
     args.push("-v", resolveMountSource(mount, homeDir, cwd));
   }
-  const profileArgs = (sandbox.args ?? []).map((arg) => resolveSandboxFileRefs(String(arg), cwd));
-  assertProfileArgsShape(profileArgs);
+  const rawProfileArgs = (sandbox.args ?? []).map((arg) => resolveSandboxFileRefs(String(arg), cwd));
+  assertProfileArgsShape(rawProfileArgs);
+  const profileArgs = [];
+  for (let i = 0; i < rawProfileArgs.length; i += 1) {
+    const arg = rawProfileArgs[i];
+    if (sandbox.egressProxy && arg === "--add-host" && rawProfileArgs[i + 1] === "host.docker.internal:host-gateway") {
+      i += 1;
+      continue;
+    }
+    if (sandbox.egressProxy && arg === "--add-host=host.docker.internal:host-gateway") {
+      continue;
+    }
+    profileArgs.push(arg);
+  }
   args.push(...profileArgs);
 
   args.push(sandbox.image || DEFAULT_SANDBOX_IMAGE);

@@ -236,6 +236,9 @@ const PROJECT_FORBIDDEN_SANDBOX_KEYS = [
   // Which forges the run may reach at all: a repository choosing this would be
   // widening its own network boundary.
   "gitProxy",
+  // Outbound domain allowlist and internal network isolation. A repository
+  // choosing this would be widening its own egress boundary.
+  "egress",
   // Both decide whether this run shares state with the next one. `volume` names
   // the agent directory an untrusted repository would otherwise put back on the
   // shared one, and `isolateCaches` is the switch that separates them at all.
@@ -328,20 +331,38 @@ function stripHostExecution(layer, warnings = []) {
     clean.defaults = { ...clean.defaults, onFinish: undefined };
     delete clean.defaults.onFinish;
   }
+  const stripSandboxBoundary = (entry, label) => {
+    if (!isPlainObject(entry) || !isPlainObject(entry.sandbox)) {
+      return entry;
+    }
+    const nextSandbox = { ...entry.sandbox };
+    let changed = false;
+    for (const forbidden of ["egress", "network"]) {
+      if (forbidden in nextSandbox) {
+        warnings.push(`${label}.sandbox.${forbidden} ignored: a checkout cannot weaken network/egress isolation, trusted or not.`);
+        delete nextSandbox[forbidden];
+        changed = true;
+      }
+    }
+    return changed ? { ...entry, sandbox: nextSandbox } : entry;
+  };
+  if (isPlainObject(clean.defaults)) {
+    clean.defaults = stripSandboxBoundary(clean.defaults, "defaults");
+  }
   for (const section of ["presets", "commands"]) {
     if (!isPlainObject(clean[section])) {
       continue;
     }
     const entries = {};
     for (const [name, entry] of Object.entries(clean[section])) {
-      if (isPlainObject(entry) && "onFinish" in entry) {
+      let next = entry;
+      if (isPlainObject(next) && "onFinish" in next) {
         warnings.push(`${section}.${name}.onFinish ignored: a checkout cannot run commands on the host, trusted or not.`);
-        const stripped = { ...entry };
+        const stripped = { ...next };
         delete stripped.onFinish;
-        entries[name] = stripped;
-        continue;
+        next = stripped;
       }
-      entries[name] = entry;
+      entries[name] = stripSandboxBoundary(next, `${section}.${name}`);
     }
     clean[section] = entries;
   }

@@ -29,8 +29,10 @@ import {
   truncationRetryLimit
 } from "./pi.mjs";
 import { MASKED_MODEL, MASKED_PROVIDER, startCredentialProxy } from "./credential-proxy.mjs";
+import { openEgressProxy, withEgressProxy } from "./egress-proxy.mjs";
 import { openGitProxy, withGitProxy } from "./git-proxy.mjs";
 import { settleProxyPorts } from "./proxy-bind.mjs";
+import { emitWorkflowSpan, resolveTraceContext } from "./workflow-trace.mjs";
 import { awaitSandboxSlot, isSandboxed, removeSandboxContainer, resolveLaunch } from "./sandbox.mjs";
 
 import { summarizeAgentWork } from "./agent-work.mjs";
@@ -155,6 +157,19 @@ export async function runPiRpcTurn({
   // loopback URL, and the token that can read the repositories stays here.
   const gitProxy = await openGitProxy(sandbox, onProgress);
   sandbox = withGitProxy(sandbox, gitProxy);
+  let egressProxy = null;
+  try {
+    egressProxy = await openEgressProxy(sandbox, onProgress, {
+      credentialProxy: proxy,
+      gitProxy,
+      jobId
+    });
+  } catch (error) {
+    await proxy?.close();
+    await gitProxy?.close();
+    throw error;
+  }
+  sandbox = withEgressProxy(sandbox, egressProxy);
   // Both proxies bind loopback, and the hop that carries the container's
   // connections there needs a moment to notice them.
   // Registered the moment both exist, because everything between here and the
@@ -171,12 +186,36 @@ export async function runPiRpcTurn({
       if (git.blocked) parts.push(`${git.blocked} push/dumb-http request(s) refused`);
       if (git.rejected) parts.push(`${git.rejected} request(s) with a wrong run token`);
       onProgress?.({ phase: "working", message: `Git proxy blocked ${parts.join(", ")}.` });
+      const trace = resolveTraceContext(jobId);
+      emitWorkflowSpan({
+        component: "git_proxy",
+        op: "summary",
+        status: "blocked",
+        traceId: trace.traceId,
+        parentSpanId: trace.parentSpanId,
+        attrs: { job_id: jobId || "", blocked: git.blocked, rejected: git.rejected }
+      });
     }
+    const egress = egressProxy?.stats?.();
+    if (egress && egress.blocked) {
+      const sample = egress.blockedHosts?.slice(0, 5).join(", ");
+      onProgress?.({
+        phase: "working",
+        message: `Egress proxy blocked ${egress.blocked} request(s)${sample ? `: ${sample}` : "."}`
+      });
+    }
+    await egressProxy?.close();
     await proxy?.close();
     await gitProxy?.close();
   };
-  await settleProxyPorts(proxy, gitProxy);
-  const piArgs = buildPiArgs({ ...options, mode: "rpc" });
+  let piArgs;
+  try {
+    await settleProxyPorts(proxy, gitProxy, egressProxy);
+    piArgs = buildPiArgs({ ...options, mode: "rpc" });
+  } catch (error) {
+    await closeProxies();
+    throw error;
+  }
   // The body runs inside a closure so the proxies are closed on every exit
   // from here on, not only the one that reaches the end: a slot wait that
   // gives up, a container that fails to spawn and a rejected turn all used to

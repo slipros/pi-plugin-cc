@@ -8,7 +8,7 @@ import { budgetExceeded } from "./budget.mjs";
 import { isTruncationReason } from "./finish-reason.mjs";
 import { listModels } from "./models.mjs";
 import { binaryAvailable, runCommand } from "./process.mjs";
-import { MASKED_MODEL, MASKED_PROVIDER, startCredentialProxy } from "./credential-proxy.mjs";
+import { MASKED_MODEL, MASKED_PROVIDER, resolveProviderEndpoint, startCredentialProxy } from "./credential-proxy.mjs";
 import { openEgressProxy, withEgressProxy } from "./egress-proxy.mjs";
 import { openGitProxy, withGitProxy } from "./git-proxy.mjs";
 import { settleProxyPorts } from "./proxy-bind.mjs";
@@ -861,10 +861,22 @@ export async function runPiTurn({
   sandbox = withGitProxy(sandbox, gitProxy);
   let egressProxy = null;
   try {
+    const extraAllowHosts = [];
+    if (!proxy && sandbox?.provider) {
+      try {
+        const directEndpoint = await resolveProviderEndpoint(os.homedir(), sandbox.provider, requestedModel || null);
+        if (directEndpoint?.baseUrl) {
+          extraAllowHosts.push(new URL(directEndpoint.baseUrl).hostname);
+        }
+      } catch {
+        // Best-effort fallback: leave allowlist as configured.
+      }
+    }
     egressProxy = await openEgressProxy(sandbox, onProgress, {
       credentialProxy: proxy,
       gitProxy,
-      jobId
+      jobId,
+      extraAllowHosts
     });
   } catch (error) {
     await proxy?.close();

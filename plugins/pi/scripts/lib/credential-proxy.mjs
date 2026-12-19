@@ -150,7 +150,7 @@ function isEncodedBody(request) {
  *
  * @returns {{ baseUrl: string, api: string } | null}
  */
-export async function resolveProviderEndpoint(homeDir, provider) {
+export async function resolveProviderEndpoint(homeDir, provider, model = null) {
   if (!provider) {
     return null;
   }
@@ -163,7 +163,7 @@ export async function resolveProviderEndpoint(homeDir, provider) {
   } catch {
     // No user table, or an unreadable one: the built-in catalogue may still know.
   }
-  return builtInEndpoint(provider);
+  return builtInEndpoint(provider, model);
 }
 
 /**
@@ -178,19 +178,35 @@ export async function resolveProviderEndpoint(homeDir, provider) {
  * per machine and version manager. Any failure returns null, which puts the
  * caller back on mounting a single credential rather than breaking the run.
  */
-async function builtInEndpoint(provider) {
+async function builtInEndpoint(provider, model = null) {
   const catalogue = await loadBuiltInCatalogue();
   const models = catalogue?.[provider];
   if (!models) {
     return null;
   }
+  if (model) {
+    const modelId = modelIdFor(provider, model);
+    const chosen = modelId ? (models[modelId] ?? Object.values(models).find((entry) => entry?.id === modelId)) : null;
+    if (chosen?.baseUrl) {
+      return {
+        baseUrl: String(chosen.baseUrl),
+        api: String(chosen.api ?? ""),
+        source: "pi catalogue"
+      };
+    }
+  }
   // One provider can list several base URLs (a versioned path beside a bare
   // one); the shortest is the prefix the others extend.
-  const urls = [...new Set(Object.values(models).map((model) => model?.baseUrl).filter(Boolean))].sort(
+  const entries = Object.values(models).filter((entry) => entry?.baseUrl);
+  const urls = [...new Set(entries.map((entry) => entry.baseUrl))].sort(
     (left, right) => String(left).length - String(right).length
   );
-  const api = Object.values(models).find((model) => model?.api)?.api ?? "";
-  return urls.length ? { baseUrl: String(urls[0]), api: String(api), source: "pi catalogue" } : null;
+  if (!urls.length) {
+    return null;
+  }
+  const chosenUrl = String(urls[0]);
+  const api = entries.find((entry) => String(entry.baseUrl) === chosenUrl && entry?.api)?.api ?? "";
+  return { baseUrl: chosenUrl, api: String(api), source: "pi catalogue" };
 }
 
 /**
@@ -223,23 +239,48 @@ async function describeBuiltInProvider(provider) {
 
 let cataloguePromise;
 
+const VALID_MANAGED_VERSION_RE = /^[0-9A-Za-z._+-]+$/;
+const MODELS_GENERATED_REL = path.join("node_modules", "@earendil-works", "pi-ai", "dist", "models.generated.js");
+
+export function findBuiltInCataloguePath(binaryPath) {
+  if (!binaryPath) {
+    return null;
+  }
+  let dir = path.dirname(fs.realpathSync(binaryPath));
+  for (let depth = 0; depth < 6 && dir !== path.dirname(dir); depth += 1) {
+    const direct = path.join(dir, MODELS_GENERATED_REL);
+    if (fs.existsSync(direct)) {
+      return direct;
+    }
+    const currentFile = path.join(dir, "install", "current-version");
+    if (fs.existsSync(currentFile)) {
+      try {
+        const version = fs.readFileSync(currentFile, "utf8").trim();
+        if (version && version !== "." && version !== ".." && VALID_MANAGED_VERSION_RE.test(version)) {
+          const managed = path.join(dir, "install", "releases", version, MODELS_GENERATED_REL);
+          if (fs.existsSync(managed)) {
+            return managed;
+          }
+        }
+      } catch {
+        // Keep walking up if current-version is unreadable.
+      }
+    }
+    dir = path.dirname(dir);
+  }
+  return null;
+}
+
 function loadBuiltInCatalogue() {
   cataloguePromise ??= (async () => {
     try {
       const binary = runCommand("which", ["pi"]).stdout.trim().split("\n")[0];
-      if (!binary) {
+      const candidate = findBuiltInCataloguePath(binary);
+      if (!candidate) {
         return null;
       }
-      let dir = path.dirname(fs.realpathSync(binary));
-      for (let depth = 0; depth < 6 && dir !== path.dirname(dir); depth += 1) {
-        const candidate = path.join(dir, "node_modules", "@earendil-works", "pi-ai", "dist", "models.generated.js");
-        if (fs.existsSync(candidate)) {
-          const module = await import(pathToFileURL(candidate).href);
-          return module?.MODELS ?? null;
-        }
-        dir = path.dirname(dir);
-      }
-      return null;
+      const module = await import(pathToFileURL(candidate).href);
+      return module?.MODELS ?? null;
     } catch {
       return null;
     }
@@ -595,7 +636,7 @@ export async function startCredentialProxy({
   // Without an id nothing is recorded rather than orphaned rows accumulating.
   jobId = null
 } = {}) {
-  const endpoint = await resolveProviderEndpoint(homeDir, provider);
+  const endpoint = await resolveProviderEndpoint(homeDir, provider, model);
   const credential = credentialOf(authEntry);
   if (!endpoint || !credential) {
     return null;

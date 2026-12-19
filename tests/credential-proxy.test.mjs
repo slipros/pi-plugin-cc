@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { credentialOf, resolveProviderEndpoint, startCredentialProxy } from "../plugins/pi/scripts/lib/credential-proxy.mjs";
+import { credentialOf, findBuiltInCataloguePath, resolveProviderEndpoint, startCredentialProxy } from "../plugins/pi/scripts/lib/credential-proxy.mjs";
 
 // Prevent unit tests from polluting the real ~/.gemini/state/workflow-traces/.
 process.env.WORKFLOW_TRACE = "0";
@@ -840,4 +840,45 @@ test("Google's spelling of the finish reason is read, and read raw", async () =>
   const whole = createStreamMeter();
   whole.finishNonStream(JSON.stringify({ candidates: [{ finishReason: "MAX_TOKENS" }] }));
   assert.equal(whole.summary().finish_reason, "MAX_TOKENS");
+});
+
+test("findBuiltInCataloguePath resolves managed pi install releases and rejects traversal", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-catalogue-test-"));
+  try {
+    const binDir = path.join(tmp, "agent", "bin");
+    const binPath = path.join(binDir, "pi");
+    const installDir = path.join(tmp, "agent", "install");
+    const releaseModels = path.join(
+      installDir,
+      "releases",
+      "1.10.0",
+      "node_modules",
+      "@earendil-works",
+      "pi-ai",
+      "dist",
+      "models.generated.js"
+    );
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(path.dirname(releaseModels), { recursive: true });
+    fs.writeFileSync(binPath, "#!/bin/sh\n", "utf8");
+    fs.writeFileSync(path.join(installDir, "current-version"), "1.10.0\n", "utf8");
+    fs.writeFileSync(releaseModels, "export const MODELS = {};\n", "utf8");
+
+    assert.equal(findBuiltInCataloguePath(binPath), releaseModels);
+
+    // Path traversal or invalid version must be ignored.
+    fs.writeFileSync(path.join(installDir, "current-version"), "../1.10.0\n", "utf8");
+    assert.equal(findBuiltInCataloguePath(binPath), null);
+
+    // Direct node_modules layout still works.
+    const directModels = path.join(tmp, "direct", "node_modules", "@earendil-works", "pi-ai", "dist", "models.generated.js");
+    const directBin = path.join(tmp, "direct", "bin", "pi");
+    fs.mkdirSync(path.dirname(directModels), { recursive: true });
+    fs.mkdirSync(path.dirname(directBin), { recursive: true });
+    fs.writeFileSync(directBin, "#!/bin/sh\n", "utf8");
+    fs.writeFileSync(directModels, "export const MODELS = {};\n", "utf8");
+    assert.equal(findBuiltInCataloguePath(directBin), directModels);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

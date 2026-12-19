@@ -662,7 +662,11 @@ function portFromUrl(urlString) {
  * the isolated agent can reach only allowed domains plus the run's proxies and
  * configured local ports.
  */
-export async function openEgressProxy(sandbox, onProgress, { credentialProxy = null, gitProxy = null, jobId = null } = {}) {
+export async function openEgressProxy(
+  sandbox,
+  onProgress,
+  { credentialProxy = null, gitProxy = null, jobId = null, extraAllowHosts = [] } = {}
+) {
   if (!sandbox || sandbox.mode === "none" || sandbox === false) {
     return null;
   }
@@ -670,6 +674,14 @@ export async function openEgressProxy(sandbox, onProgress, { credentialProxy = n
   if (!policy) {
     return null;
   }
+  const allowSet = new Set(policy.allow);
+  for (const raw of extraAllowHosts ?? []) {
+    const host = normalizeHost(raw);
+    if (host) {
+      allowSet.add(host);
+    }
+  }
+  const effectiveAllow = [...allowSet];
   const suffix = runSuffix(jobId);
   const perRunNetwork = !policy.network;
   const networkName = policy.network || `${DEFAULT_EGRESS_NETWORK_PREFIX}-${suffix}`;
@@ -683,7 +695,7 @@ export async function openEgressProxy(sandbox, onProgress, { credentialProxy = n
   }
 
   const proxy = await startEgressProxy({
-    allow: policy.allow,
+    allow: effectiveAllow,
     allowLocalPorts: policy.allowLocalPorts,
     extraHostPorts,
     jobId,
@@ -711,7 +723,7 @@ export async function openEgressProxy(sandbox, onProgress, { credentialProxy = n
   try {
     onProgress?.({
       phase: "starting",
-      message: `Egress allowlist active: network ${networkName} via ${relay.proxyUrl} (${policy.allow.length} domain rule(s), ${policy.allowLocalPorts.length} local port(s)).`
+      message: `Egress allowlist active: network ${networkName} via ${relay.proxyUrl} (${effectiveAllow.length} domain rule(s), ${policy.allowLocalPorts.length} local port(s)).`
     });
   } catch {
     // Do not leak relay/network if progress callback throws.

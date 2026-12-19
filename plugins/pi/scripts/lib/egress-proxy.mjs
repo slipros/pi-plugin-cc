@@ -575,15 +575,30 @@ const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 function pickInternalIp() {
+  // Determine which interface carries the default route (bridge) via
+  // /proc/net/route; Docker may order eth0/eth1 arbitrarily when starting a
+  // dual-homed container, so name-based filtering ("!== eth0") can bind the
+  // wrong interface and cause ECONNREFUSED on the internal network IP.
+  let bridgeIface = "";
+  try {
+    const routes = fs.readFileSync("/proc/net/route", "utf8").split("\\n").slice(1);
+    for (const line of routes) {
+      const cols = line.trim().split(/\\s+/);
+      if (cols.length >= 2 && cols[1] === "00000000") {
+        bridgeIface = cols[0];
+        break;
+      }
+    }
+  } catch {}
   const ifaces = os.networkInterfaces();
-  // bridge is attached on create (eth0); the per-run internal network is
-  // attached via "docker network connect" (eth1). Never rely on "hostname -i"
-  // ordering, which can pick eth0 and cause ECONNREFUSED on the internal IP.
+  const candidates = [];
   for (const [name, addrs] of Object.entries(ifaces)) {
-    if (name === "lo" || name === "eth0") continue;
+    if (name === "lo" || name === bridgeIface) continue;
     const v4 = (addrs || []).find((a) => a.family === "IPv4" && !a.internal);
-    if (v4) return v4.address;
+    if (v4) candidates.push({ name, address: v4.address });
   }
+  if (candidates.length === 1) return candidates[0].address;
+  if (candidates.length > 1) return candidates[0].address;
   return "";
 }
 const bindIp = pickInternalIp();

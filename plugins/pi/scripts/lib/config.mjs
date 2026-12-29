@@ -15,8 +15,9 @@ import { DEFAULT_CACHE_TTL } from "./sessions.mjs";
  * Layering, lowest priority first:
  *   1. built-in defaults below
  *   2. user config    ~/.config/pia/config.json (or $PI_CONFIG_DIR/config.json)
- *   3. project config <workspace>/.pia/config.json
- *   4. command line flags (applied by the caller)
+ *   3. includeIf      conditional user layers matched by workspace directory prefix
+ *   4. project config <workspace>/.pia/config.json
+ *   5. command line flags (applied by the caller)
  *
  * Layers merge field by field, so a project can tune one detail of a global
  * preset — a model, an extra mount — without restating the whole thing. See
@@ -460,6 +461,58 @@ export function workspaceIsTrusted(workspaceRoot) {
 }
 
 /**
+ * Match conditional user config files (`includeIf`) against `workspaceRoot`,
+ * modeled after `git config` `includeIf`.
+ *
+ * Keys are directory prefixes (optionally prefixed with `dir:` or `gitdir:`),
+ * values are a file path or an array of file paths resolved relative to the
+ * user config directory (or `~` / absolute). More general prefixes apply first,
+ * more specific prefixes override them.
+ */
+function resolveIncludeIfPaths(userLayer, userPath, workspaceRoot) {
+  if (!isPlainObject(userLayer?.includeIf)) {
+    return [];
+  }
+  const homeDir = os.homedir();
+  const baseDir = path.dirname(userPath);
+  const target = path.resolve(workspaceRoot ?? ".");
+  const matched = [];
+
+  for (const [rawPattern, rawTargets] of Object.entries(userLayer.includeIf)) {
+    const cleaned = String(rawPattern).replace(/^(?:gitdir|dir):/i, "").trim();
+    if (!cleaned) {
+      continue;
+    }
+    const root = path.resolve(cleaned.replace(/^~(?=\/|$)/, homeDir));
+    if (target === root || target.startsWith(`${root}${path.sep}`)) {
+      const files = Array.isArray(rawTargets) ? rawTargets : [rawTargets];
+      matched.push({ rootLen: root.length, files });
+    }
+  }
+
+  // General prefixes first, more specific prefixes later so they win on merge.
+  matched.sort((a, b) => a.rootLen - b.rootLen);
+
+  const seen = new Set([path.resolve(userPath)]);
+  const out = [];
+  for (const entry of matched) {
+    for (const rawFile of entry.files) {
+      if (typeof rawFile !== "string" || !rawFile.trim()) {
+        continue;
+      }
+      const expanded = rawFile.trim().replace(/^~(?=\/|$)/, homeDir);
+      const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseDir, expanded);
+      if (seen.has(resolved)) {
+        continue;
+      }
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  }
+  return out;
+}
+
+/**
  * @returns {{ config: object, sources: string[], errors: string[], warnings: string[] }}
  */
 export function loadConfig(workspaceRoot) {
@@ -476,6 +529,22 @@ export function loadConfig(workspaceRoot) {
   if (user.value) {
     sources.push(userPath);
     config = mergeConfigLayer(config, user.value);
+
+    for (const incPath of resolveIncludeIfPaths(user.value, userPath, workspaceRoot)) {
+      if (!fs.existsSync(incPath)) {
+        warnings.push(`includeIf target not found: ${incPath}`);
+        continue;
+      }
+      const inc = readJsonFile(incPath);
+      if (inc.error) {
+        errors.push(inc.error);
+        continue;
+      }
+      if (inc.value) {
+        sources.push(incPath);
+        config = mergeConfigLayer(config, inc.value);
+      }
+    }
   }
 
   const trusted = isTrustedWorkspace(user.value, workspaceRoot);

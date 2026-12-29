@@ -362,3 +362,72 @@ test("loadConfig respects PI_CONFIG_DIR and never double-loads when project and 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("loadConfig applies user includeIf layers from general to specific and warns on missing files", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-includeif-test-"));
+  const prev = process.env.PI_CONFIG_DIR;
+  try {
+    const cfgDir = path.join(tmp, "pia-cfg");
+    const profilesDir = path.join(cfgDir, "profiles");
+    const workParent = path.join(tmp, "work", "org");
+    const workChild = path.join(workParent, "service-a");
+    const workOther = path.join(tmp, "work", "other");
+    fs.mkdirSync(profilesDir, { recursive: true });
+    fs.mkdirSync(workChild, { recursive: true });
+    fs.mkdirSync(workOther, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(profilesDir, "org.json"),
+      JSON.stringify({
+        defaults: { model: "org-model" },
+        presets: { dev: { model: "org-dev", appendSystemPrompt: ["org-rule"] } }
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(profilesDir, "service-a.json"),
+      JSON.stringify({
+        presets: { dev: { model: "svc-a-model", appendSystemPrompt: ["svc-rule"] } }
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(cfgDir, "config.json"),
+      JSON.stringify({
+        defaults: { model: "base-model" },
+        presets: { dev: { model: "base-dev", thinking: "high" } },
+        includeIf: {
+          [`gitdir:${workChild}/`]: "profiles/service-a.json",
+          [`dir:${workParent}/`]: ["profiles/org.json", "profiles/missing.json"]
+        }
+      }),
+      "utf8"
+    );
+
+    process.env.PI_CONFIG_DIR = cfgDir;
+
+    // Nested workspace matches both org (general) and service-a (specific wins)
+    const loadedChild = loadConfig(workChild);
+    assert.equal(loadedChild.errors.length, 0);
+    assert.equal(loadedChild.warnings.length, 1);
+    assert.match(loadedChild.warnings[0], /includeIf target not found/);
+    assert.equal(loadedChild.config.defaults.model, "org-model");
+    assert.equal(loadedChild.config.presets.dev.model, "svc-a-model");
+    assert.equal(loadedChild.config.presets.dev.thinking, "high");
+    assert.deepEqual(loadedChild.config.presets.dev.appendSystemPrompt, ["org-rule", "svc-rule"]);
+    assert.equal(loadedChild.sources.length, 3);
+
+    // Unmatched workspace stays on base config
+    const loadedOther = loadConfig(workOther);
+    assert.equal(loadedOther.config.defaults.model, "base-model");
+    assert.equal(loadedOther.config.presets.dev.model, "base-dev");
+    assert.equal(loadedOther.sources.length, 1);
+  } finally {
+    if (prev === undefined) {
+      delete process.env.PI_CONFIG_DIR;
+    } else {
+      process.env.PI_CONFIG_DIR = prev;
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

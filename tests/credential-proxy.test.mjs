@@ -680,7 +680,7 @@ test("provider response headers do not cross the mask, and streaming still does"
     const response = await fetch(`${local}/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${proxy.token}`, "content-type": "application/json" },
-      body: "{}"
+      body: JSON.stringify({ model: "m", messages: [] })
     });
     await response.text();
 
@@ -880,5 +880,201 @@ test("findBuiltInCataloguePath resolves managed pi install releases and rejects 
     assert.equal(findBuiltInCataloguePath(directBin), directModels);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function rawProxyPost(base, reqPath, headers, body) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(base);
+    const request = http.request(
+      { host: url.hostname, port: url.port, method: "POST", path: reqPath, headers },
+      (response) => {
+        const chunks = [];
+        response.on("data", (chunk) => chunks.push(chunk));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode,
+            body: Buffer.concat(chunks).toString("utf8")
+          })
+        );
+      }
+    );
+    request.on("error", reject);
+    if (body !== null && body !== undefined) {
+      request.write(body);
+    }
+    request.end();
+  });
+}
+
+test("model POST routes enforce Content-Type, JSON object, and non-empty model with or without realModel (@ФТ-11, CREDPROXY-01..03)", async () => {
+  const zlib = await import("node:zlib");
+  const upstream = await startUpstream();
+  const home = fakeHome(upstream.port);
+
+  try {
+  for (const model of [null, "test-provider/real-model-v2"]) {
+    const label = model ? "masked" : "unmasked";
+    const proxy = await startCredentialProxy({
+      homeDir: home,
+      provider: "test-provider",
+      model,
+      authEntry: { key: "REAL-SECRET" }
+    });
+    const local = proxy.url.replace("host.docker.internal", "127.0.0.1");
+    const auth = { authorization: `Bearer ${proxy.token}` };
+
+    try {
+      const invalidCases = [
+        ["CREDPROXY-01 non-json", "/chat/completions", { ...auth, "content-type": "text/plain" }, '{"model":"x"}'],
+        ["messages text/plain non-json", "/messages", { ...auth, "content-type": "text/plain" }, "plain text"],
+        ["messages text/plain valid json", "/messages", { ...auth, "content-type": "text/plain" }, '{"model":"x"}'],
+        ["content-type json-patch", "/chat/completions", { ...auth, "content-type": "application/json-patch+json" }, '{"model":"x"}'],
+        ["content-type form", "/responses", { ...auth, "content-type": "application/x-www-form-urlencoded" }, "model=x"],
+        ["missing content-type", "/chat/completions", { ...auth }, '{"model":"x"}'],
+        ["CREDPROXY-02 no model", "/chat/completions", { ...auth, "content-type": "application/json" }, '{"messages":[]}'],
+        [
+          "CREDPROXY-03 dup slash + empty model",
+          "//v1/chat/completions?stream=true",
+          { ...auth, "content-type": "application/json" },
+          '{"model":"   "}'
+        ],
+        ["empty body", "/chat/completions", { ...auth, "content-type": "application/json" }, ""],
+        ["responses empty body", "/responses", { ...auth, "content-type": "application/json" }, ""],
+        ["invalid json", "/chat/completions", { ...auth, "content-type": "application/json" }, "{bad"],
+        ["json array", "/chat/completions", { ...auth, "content-type": "application/json" }, "[]"],
+        ["json null", "/chat/completions", { ...auth, "content-type": "application/json" }, "null"],
+        ["json string primitive", "/chat/completions", { ...auth, "content-type": "application/json" }, '"hello"'],
+        ["json number primitive", "/chat/completions", { ...auth, "content-type": "application/json" }, "123"],
+        ["json boolean primitive", "/chat/completions", { ...auth, "content-type": "application/json" }, "true"],
+        ["numeric model", "/chat/completions", { ...auth, "content-type": "application/json" }, '{"model":42}'],
+        ["null model", "/chat/completions", { ...auth, "content-type": "application/json" }, '{"model":null}'],
+        ["empty string model", "/chat/completions", { ...auth, "content-type": "application/json" }, '{"model":""}'],
+        ["whitespace model on /chat/completions", "/chat/completions", { ...auth, "content-type": "application/json" }, '{"model":"   "}'],
+        ["tab/newline model on /chat/completions", "/chat/completions", { ...auth, "content-type": "application/json" }, '{"model":"\\t\\n "}'],
+        ["nbsp whitespace model on /chat/completions", "/chat/completions", { ...auth, "content-type": "application/json" }, '{"model":"\\u00a0"}'],
+        ["whitespace model on /messages", "/messages", { ...auth, "content-type": "application/json" }, '{"model":"   "}'],
+        ["whitespace model on /responses", "/responses", { ...auth, "content-type": "application/json" }, '{"model":"   "}'],
+        ["whitespace model on trailing slash", "/chat/completions/", { ...auth, "content-type": "application/json" }, '{"model":"   "}'],
+        ["whitespace model on percent-encoded path", "/%63hat/completions?stream=true", { ...auth, "content-type": "application/json" }, '{"model":"   "}'],
+        ["whitespace model on internal double-slash", "/v1//chat/completions?stream=true", { ...auth, "content-type": "application/json" }, '{"model":"   "}'],
+        ["trailing slash no model", "/chat/completions/", { ...auth, "content-type": "application/json" }, "{}"],
+        ["double slash inside path", "/v1//chat/completions", { ...auth, "content-type": "application/json" }, "{}"],
+        ["query stream no model", "/chat/completions?stream=true", { ...auth, "content-type": "application/json" }, "{}"],
+        ["percent-encoded path", "/%63hat/completions?stream=true", { ...auth, "content-type": "application/json" }, "{}"],
+        ["double-encoded chat path", "/v1/%2563hat/completions", { ...auth, "content-type": "application/json" }, '{"model":"   "}'],
+        ["matrix param on completions", "/v1/chat/completions;v=1", { ...auth, "content-type": "application/json" }, "{}"],
+        ["matrix param on chat segment", "/v1/chat;x=1/completions", { ...auth, "content-type": "application/json" }, "{}"],
+        ["matrix param dotdot", "/v1/..;v=1/chat/completions", { ...auth, "content-type": "application/json" }, '{"model":"x"}'],
+        ["trailing encoded space on model route", "/v1/chat/completions%20", { ...auth, "content-type": "application/json" }, "{}"],
+        [
+          "matrix param with octet-stream gzip",
+          "/v1/chat/completions;v=1",
+          { ...auth, "content-type": "application/octet-stream", "content-encoding": "gzip" },
+          zlib.gzipSync(Buffer.from('{"model":"x"}', "utf8"))
+        ],
+        ["messages route no model", "/messages", { ...auth, "content-type": "application/json" }, '{"messages":[]}'],
+        ["percent-encoded messages", "/%6dessages", { ...auth, "content-type": "application/json" }, "{}"],
+        ["responses route no model", "/responses", { ...auth, "content-type": "application/json" }, "{}"],
+        ["percent-encoded responses", "/%72esponses", { ...auth, "content-type": "application/json" }, "{}"],
+        ["invalid percent %ZZ", "/%ZZ/chat/completions", { ...auth, "content-type": "application/json" }, '{"model":"x"}'],
+        ["truncated percent %2", "/chat/completions%2", { ...auth, "content-type": "application/json" }, '{"model":"x"}'],
+        [
+          "gzip body on model route",
+          "/chat/completions",
+          { ...auth, "content-type": "application/json", "content-encoding": "gzip" },
+          zlib.gzipSync(Buffer.from('{"model":"x"}', "utf8"))
+        ]
+      ];
+
+      const before = upstream.seen.length;
+      for (const [name, reqPath, headers, body] of invalidCases) {
+        const res = await rawProxyPost(local, reqPath, headers, body);
+        assert.equal(res.status, 400, `${label} / ${name} must return 400`);
+        assert.ok(!res.body.includes("REAL-SECRET"), `${label} / ${name} must not leak credential`);
+        if (name.includes("whitespace model") || name.includes("tab/newline model")) {
+          assert.match(res.body, /non-empty string model/i, `${label} / ${name} must fail model validation`);
+        }
+      }
+      assert.equal(upstream.seen.length, before, `${label}: zero invalid requests may reach upstream`);
+
+      // Valid Content-Type with mixed case and charset parameter + canonicalized path variants pass.
+      const validPaths = [
+        "/chat/completions",
+        "/chat/completions/",
+        "/%63hat/completions?stream=true",
+        "/v1//chat/completions",
+        "/messages",
+        "/responses"
+      ];
+      for (const reqPath of validPaths) {
+        const res = await rawProxyPost(
+          local,
+          reqPath,
+          { ...auth, "content-type": "APPLICATION/JSON; charset=utf-8" },
+          JSON.stringify({ model: "agent-model", messages: [] })
+        );
+        assert.equal(res.status, 200, `${label} / ${reqPath} must succeed`);
+        const sent = JSON.parse(upstream.seen.at(-1).body);
+        assert.equal(sent.model, model ? "real-model-v2" : "agent-model");
+      }
+    } finally {
+      await proxy.close();
+    }
+  }
+
+  // Also verify root baseUrl (without /v1 suffix) enforces /v1/* canonicalized model routes.
+  const rootHome = fakeHome(upstream.port, { baseUrl: `http://127.0.0.1:${upstream.port}` });
+  const rootProxy = await startCredentialProxy({
+    homeDir: rootHome,
+    provider: "test-provider",
+    model: "test-provider/real-model-v2",
+    authEntry: { key: "REAL-SECRET" }
+  });
+  const rootLocal = rootProxy.url.replace("host.docker.internal", "127.0.0.1");
+  const rootAuth = { authorization: `Bearer ${rootProxy.token}` };
+  try {
+    const before = upstream.seen.length;
+    for (const [reqPath, ct, body] of [
+      ["/v1/chat/completions", "application/json", "{}"],
+      ["/v1/chat/completions/", "application/json", "{}"],
+      ["//v1/chat/completions", "application/json", "{}"],
+      ["/v1/chat/completions?stream=true", "application/json", "{}"],
+      ["/v1/%63hat/completions", "application/json", "{}"],
+      ["/v1/chat/completions", "application/json", '{"model":"   "}'],
+      ["/v1/%63hat/completions", "application/json", '{"model":"   "}'],
+      ["/v1/%2563hat/completions", "application/json", '{"model":"   "}'],
+      ["/v1/chat/completions;v=1", "application/json", "{}"],
+      ["/v1/chat/completions%20", "application/json", "{}"],
+      ["/v1/messages", "application/json", '{"model":"   "}'],
+      ["/v1/responses", "application/json", '{"model":" \\t "}'],
+      ["/v1/messages", "text/plain", "not json"],
+      ["/v1/messages", "text/plain", '{"model":"x"}'],
+      ["/v1/responses", "application/json", ""]
+    ]) {
+      const res = await rawProxyPost(rootLocal, reqPath, { ...rootAuth, "content-type": ct }, body);
+      assert.equal(res.status, 400, `root baseUrl ${reqPath} must return 400`);
+      assert.ok(!res.body.includes("REAL-SECRET"), `root baseUrl ${reqPath} must not leak credential`);
+      if (body.includes('"model":"') && !JSON.parse(body).model.trim()) {
+        assert.match(res.body, /non-empty string model/i, `root baseUrl ${reqPath} must fail model validation`);
+      }
+    }
+    assert.equal(upstream.seen.length, before);
+
+    const okRes = await rawProxyPost(
+      rootLocal,
+      "/v1/%63hat/completions?stream=true",
+      { ...rootAuth, "content-type": "application/json; charset=utf-8" },
+      JSON.stringify({ model: "agent-model", messages: [] })
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(JSON.parse(upstream.seen.at(-1).body).model, "real-model-v2");
+  } finally {
+    await rootProxy.close();
+    fs.rmSync(rootHome, { recursive: true, force: true });
+  }
+  } finally {
+    await upstream.close();
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

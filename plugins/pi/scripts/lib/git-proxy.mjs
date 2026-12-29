@@ -197,26 +197,156 @@ function offeredToken(header) {
  * configured table rather than parsed as a destination — a proxy that takes its
  * upstream from the request is an open relay handing out a real credential.
  */
+function hasInvalidPercentEscape(value) {
+  return /%(?![0-9A-Fa-f]{2})/.test(value);
+}
+
+/**
+ * Decode a single path segment strictly.
+ *
+ * Rejects malformed/truncated percent-escapes, re-encoded sequences (such as
+ * `%252f`), embedded slashes/backslashes/NULs, and `.` / `..` segments.
+ */
+function decodeStrictSegment(rawSegment) {
+  if (hasInvalidPercentEscape(rawSegment)) {
+    return null;
+  }
+  let current = rawSegment;
+  let settled = false;
+  for (let round = 0; round < 8; round += 1) {
+    let decoded;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return null;
+    }
+    if (decoded === current) {
+      settled = true;
+      break;
+    }
+    if (hasInvalidPercentEscape(decoded) || /%[0-9A-Fa-f]{2}/.test(decoded)) {
+      return null;
+    }
+    current = decoded;
+  }
+  if (
+    !settled ||
+    !current ||
+    current === "." ||
+    current === ".." ||
+    current.includes("/") ||
+    current.includes("\\") ||
+    current.includes("\0")
+  ) {
+    return null;
+  }
+  return current;
+}
+
+/**
+ * Decode a query parameter key iteratively to catch encoded aliases of `service`.
+ */
+function decodeQueryKeyFully(rawKey) {
+  let current = rawKey;
+  for (let round = 0; round < 8; round += 1) {
+    const normalized = current.replace(/\+/g, " ");
+    if (hasInvalidPercentEscape(normalized)) {
+      return null;
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(normalized);
+    } catch {
+      return null;
+    }
+    if (decoded === current) {
+      return current;
+    }
+    current = decoded;
+  }
+  return null;
+}
+
+/**
+ * Validate raw query string for `GET .../info/refs` before URLSearchParams normalization.
+ *
+ * Requires exactly one raw, unencoded `service` key with a non-empty value.
+ */
+function parseStrictServiceQuery(rawQuery) {
+  if (!rawQuery) {
+    return { error: "Missing required service query parameter." };
+  }
+  if (rawQuery.includes(";")) {
+    return { error: "Invalid query parameter separator." };
+  }
+  const serviceValues = [];
+  for (const pair of rawQuery.split("&")) {
+    if (!pair) {
+      continue;
+    }
+    const eq = pair.indexOf("=");
+    const rawKey = eq === -1 ? pair : pair.slice(0, eq);
+    const rawValue = eq === -1 ? "" : pair.slice(eq + 1);
+    if (hasInvalidPercentEscape(rawKey) || hasInvalidPercentEscape(rawValue)) {
+      return { error: "Invalid query parameter encoding." };
+    }
+    const decodedKey = decodeQueryKeyFully(rawKey);
+    if (decodedKey === null) {
+      return { error: "Invalid query parameter encoding." };
+    }
+    let decodedValue;
+    try {
+      decodedValue = decodeURIComponent(rawValue.replace(/\+/g, " "));
+    } catch {
+      return { error: "Invalid query parameter encoding." };
+    }
+    if (rawKey !== "service" && decodedKey.trim().toLowerCase() === "service") {
+      return { error: "Invalid or encoded service query parameter." };
+    }
+    if (rawKey === "service") {
+      if (!decodedValue || !decodedValue.trim()) {
+        return { error: "Empty service query parameter." };
+      }
+      serviceValues.push(decodedValue);
+    }
+  }
+  if (serviceValues.length !== 1) {
+    return { error: "Exactly one non-empty service query parameter is required." };
+  }
+  return { service: serviceValues[0] };
+}
+
 function resolveRoute(rawUrl, method, hosts) {
+  const raw = String(rawUrl ?? "");
+  if (!raw.startsWith("/") || raw.startsWith("//")) {
+    return { error: "Invalid request path." };
+  }
+  const withoutHash = raw.split("#", 1)[0];
+  const queryIndex = withoutHash.indexOf("?");
+  const rawPath = queryIndex === -1 ? withoutHash : withoutHash.slice(0, queryIndex);
+  const rawQuery = queryIndex === -1 ? "" : withoutHash.slice(queryIndex + 1);
+  if (hasInvalidPercentEscape(rawPath)) {
+    return { error: "Invalid request path." };
+  }
   let parsed;
   try {
-    parsed = new URL(rawUrl, "http://proxy.invalid");
+    parsed = new URL(raw, "http://proxy.invalid");
   } catch {
     return { error: "Invalid request path." };
   }
-  // Decoded before the `..` check, not after: `fetch` normalises a literal `..`
-  // away before it is ever sent, so the segment that actually arrives is
-  // `%2e%2e`, and comparing raw segments would wave it straight through to the
-  // upstream path. decodeURIComponent can throw on a bad escape (`%zz`), which
-  // the caller's try/catch turns into a 400 rather than a crash.
-  const segments = parsed.pathname.split("/").filter(Boolean).map((segment) => decodeURIComponent(segment));
-  if (segments.length < 2) {
+  // Inspect and strictly decode raw segments before URL normalization flattens
+  // literal `..` or hides encoded slashes/double-encoding (`%2f`, `%252f`).
+  const rawSegments = rawPath.split("/").filter(Boolean);
+  if (rawSegments.length < 2) {
     return { error: "Path must start with a configured forge host." };
   }
-  // `..` never survives to the upstream URL: repository paths do not contain it
-  // and it is the classic way out of a prefix.
-  if (segments.some((segment) => segment === "..")) {
-    return { error: "Invalid request path." };
+  const segments = [];
+  for (const rawSegment of rawSegments) {
+    const decoded = decodeStrictSegment(rawSegment);
+    if (decoded === null) {
+      return { error: "Invalid request path." };
+    }
+    segments.push(decoded);
   }
   const hostKey = segments[0];
   const host = hosts.get(hostKey);
@@ -225,9 +355,16 @@ function resolveRoute(rawUrl, method, hosts) {
   }
 
   const repoPath = `/${segments.slice(1).join("/")}`;
-  const service = parsed.searchParams.get("service");
   const isRefsAdvertisement = method === "GET" && repoPath.endsWith("/info/refs");
   const isUploadPack = method === "POST" && repoPath.endsWith(`/${UPLOAD_PACK}`);
+  let service = null;
+  if (isRefsAdvertisement) {
+    const query = parseStrictServiceQuery(rawQuery);
+    if (query.error) {
+      return { error: query.error };
+    }
+    service = query.service;
+  }
   const isReceivePack =
     (method === "POST" && repoPath.endsWith(`/${RECEIVE_PACK}`)) ||
     (isRefsAdvertisement && service === RECEIVE_PACK);

@@ -28,6 +28,10 @@ import {
   resolveWorktreeMount,
   summarizeTreeChanges
 } from "./lib/git.mjs";
+import {
+  cleanSandboxResources,
+  cleanupEgressForJob
+} from "./lib/egress-proxy.mjs";
 import { resolveGitProxyHosts } from "./lib/git-proxy.mjs";
 import {
   appendLogLine,
@@ -98,11 +102,16 @@ import {
   generateJobId,
   listJobs,
   listJobsEverywhere,
+  listUnreadableStateBuckets,
+  loadState,
   nowIso,
   resolveDetachedLogFile,
   resolvePromptFile,
   resolveStateDir,
-  upsertJob,
+  resolveStateFile,
+  saveState,
+  updateJobRecord,
+  withStateLock,
   writeJobFile
 } from "./lib/state.mjs";
 import {
@@ -825,7 +834,17 @@ function gitIdentityEnv(git) {
  *
  * @returns {boolean} true when the run was handed off and this process is done
  */
-function detachBackgroundRun({ kind, workspaceRoot, jobId, title, prompt, settings, env: extraEnv = {} }) {
+export function detachBackgroundRun({
+  kind,
+  workspaceRoot,
+  jobId,
+  title,
+  prompt,
+  settings,
+  env: extraEnv = {},
+  spawnFn = spawn,
+  stdout = process.stdout
+}) {
   const detachedLog = resolveDetachedLogFile(workspaceRoot, jobId);
   ensureStateDir(workspaceRoot);
   const handle = fs.openSync(detachedLog, "a");
@@ -840,7 +859,7 @@ function detachBackgroundRun({ kind, workspaceRoot, jobId, title, prompt, settin
   const handedText = prompt ?? "";
   fs.writeFileSync(promptFile, handedText, { encoding: "utf8", mode: 0o600 });
 
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
+  const child = spawnFn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
     cwd: process.cwd(),
     detached: true,
     stdio: ["ignore", handle, handle],
@@ -877,13 +896,40 @@ function detachBackgroundRun({ kind, workspaceRoot, jobId, title, prompt, settin
     status: "pending",
     createdAt: nowIso()
   });
-  const existing = readStoredJob(job);
-  if (!existing || existing.status === "pending") {
-    writeJobFile(workspaceRoot, jobId, job);
-    upsertJob(workspaceRoot, job);
-  }
+  withStateLock(workspaceRoot, () => {
+    const state = loadState(workspaceRoot);
+    if (!state.readable) {
+      throw new Error(
+        `Refusing to update unreadable or corrupted state file: ${resolveStateFile(workspaceRoot)}`
+      );
+    }
+    const previousState = { readable: true, jobs: [...state.jobs] };
+    const stateIndex = state.jobs.findIndex((entry) => entry.id === jobId);
+    const stateEntry = stateIndex === -1 ? null : state.jobs[stateIndex];
+    const fileEntry = readStoredJob(workspaceRoot, jobId);
+    if (
+      (stateEntry?.status && stateEntry.status !== "pending") ||
+      (fileEntry?.status && fileEntry.status !== "pending")
+    ) {
+      return;
+    }
+    const timestamp = nowIso();
+    const nextStateEntry = {
+      ...(stateEntry ?? { createdAt: timestamp, id: jobId }),
+      ...job,
+      id: jobId,
+      updatedAt: timestamp
+    };
+    if (stateIndex === -1) {
+      state.jobs.unshift(nextStateEntry);
+    } else {
+      state.jobs[stateIndex] = nextStateEntry;
+    }
+    saveState(workspaceRoot, state, { evict: true, previousState });
+    writeJobFile(workspaceRoot, jobId, { ...(fileEntry ?? {}), ...job, id: jobId });
+  });
 
-  process.stdout.write(renderBackgroundStart({ job, settings, detachedLog }));
+  stdout.write(renderBackgroundStart({ job, settings, detachedLog }));
   return true;
 }
 
@@ -1013,8 +1059,7 @@ async function executeRun({
     createdAt: nowIso()
   });
 
-  writeJobFile(workspaceRoot, jobId, job);
-  upsertJob(workspaceRoot, job);
+  updateJobRecord(workspaceRoot, jobId, job, { createJobFile: true });
 
   const onProgress = createProgressReporter({
     workspaceRoot,
@@ -1097,10 +1142,16 @@ async function executeRun({
         sandbox: settings.sandbox,
         jobId,
         onProgress,
-        onSpawn: ({ pid: piPid, containerName }) => {
+        onSpawn: ({ pid: piPid, containerName, egressNetwork = null, egressRelay = null }) => {
           // Recorded so /pi:cancel can signal pi itself, not just this wrapper —
-          // and, in a sandbox, remove the container the signal cannot reach.
-          upsertJob(workspaceRoot, { id: jobId, piPid, containerName: containerName ?? null });
+          // and, in a sandbox, remove the container and egress resources the signal cannot reach.
+          updateJobRecord(workspaceRoot, jobId, {
+            id: jobId,
+            piPid,
+            containerName: containerName ?? null,
+            egressNetwork: egressNetwork ?? null,
+            egressRelay: egressRelay ?? null
+          });
         }
       });
 
@@ -1223,8 +1274,8 @@ async function commandModels(argv, workspaceRoot) {
  * Which provider a run will authenticate against.
  *
  * Taken from `--provider` or from the `provider/model` form of the model id.
- * Null means "pi decides", and a sandboxed run then falls back to the full
- * credentials file — the only case where the whole set still travels.
+ * Null means no provider could be determined; a sandboxed run with `auth: true`
+ * and no credential proxy fails closed instead of mounting the full auth.json.
  */
 function providerOf(settings) {
   if (settings.provider) {
@@ -1992,29 +2043,59 @@ async function commandSandbox(argv, workspaceRoot) {
   }
 
   if (action === "clean") {
-    const containers = listSandboxContainers();
-    // A running container belongs to a live run: removing it kills the agent
-    // mid-task, and the job record is left claiming it is still working. Clean
-    // is for leftovers, so live ones need saying so out loud and asking again.
-    const live = containers.filter((container) => /^Up\b/i.test(String(container.status ?? "")));
-    if (live.length && !flags.all) {
-      output(
-        `${live.length} sandbox container(s) are still running: ${live.map((c) => `\`${c.name}\``).join(", ")}.\n` +
-          "Stop them with `/pi:cancel <job-id>`, or re-run `sandbox clean --all` to remove them anyway.\n",
-        { action, live: live.map((container) => container.name), removed: [] },
-        Boolean(flags.json)
-      );
-      return 1;
-    }
-    const removed = containers.filter((container) => removeSandboxContainer(container.name));
-    const payload = { action, removed: removed.map((container) => container.name), killedLive: flags.all ? live.length : 0 };
-    output(
-      removed.length
-        ? `Removed ${removed.length} sandbox container(s): ${removed.map((c) => `\`${c.name}\``).join(", ")}.\n`
-        : "No sandbox containers to remove.\n",
-      payload,
-      Boolean(flags.json)
+    const unreadableBuckets = listUnreadableStateBuckets();
+    const allJobs = [...listJobsEverywhere(), ...listJobs(workspaceRoot)];
+    const activeJobs = allJobs.filter(
+      (job) =>
+        (job.status === "running" || job.status === "pending") &&
+        Boolean(job.pid) &&
+        enrichJob(job).status !== "orphaned"
     );
+    const keepStarting = !flags.all && unreadableBuckets.length > 0;
+    const result = cleanSandboxResources({ all: Boolean(flags.all), activeJobs, keepStarting });
+    const lines = [];
+    const totalRemoved = result.removed.length + result.removedRelays.length + result.removedNetworks.length;
+    if (keepStarting) {
+      lines.push(
+        `Warning: kept starting sandbox resource(s) because ${unreadableBuckets.length} state bucket(s) are unreadable.`
+      );
+    }
+    if (result.removed.length) {
+      lines.push(
+        `Removed ${result.removed.length} sandbox container(s): ${result.removed.map((name) => `\`${name}\``).join(", ")}.`
+      );
+    }
+    if (result.removedRelays.length) {
+      lines.push(
+        `Removed ${result.removedRelays.length} egress relay container(s): ${result.removedRelays.map((name) => `\`${name}\``).join(", ")}.`
+      );
+    }
+    if (result.removedNetworks.length) {
+      lines.push(
+        `Removed ${result.removedNetworks.length} egress network(s): ${result.removedNetworks.map((name) => `\`${name}\``).join(", ")}.`
+      );
+    }
+    if (result.live.length || result.keptRelays.length || result.keptNetworks.length) {
+      lines.push(
+        `Kept active sandbox resource(s): ${result.live.length} container(s), ${result.keptRelays.length} relay(s), ${result.keptNetworks.length} network(s). ` +
+          "Stop active runs with `/pi:cancel <job-id>`, or re-run `sandbox clean --all` to remove them anyway."
+      );
+    }
+    if (!totalRemoved && !lines.length) {
+      lines.push("No sandbox resources to remove.");
+    }
+    const payload = {
+      action,
+      removed: result.removed,
+      removedRelays: result.removedRelays,
+      removedNetworks: result.removedNetworks,
+      live: result.live,
+      keptRelays: result.keptRelays,
+      keptNetworks: result.keptNetworks,
+      killedLive: result.killedLive,
+      ...(unreadableBuckets.length ? { unreadableBuckets } : {})
+    };
+    output(`${lines.join("\n")}\n`, payload, Boolean(flags.json));
     return 0;
   }
 
@@ -2074,28 +2155,40 @@ async function cancelJob(job, { wait = true } = {}) {
   // sandboxed job is only really stopped once the container is gone.
   // A run with no sandbox has no container to remove; only guess a name when
   // the job actually had one.
+  const storedBeforeCleanup = readStoredJob(workspaceRoot, job.id) ?? {};
   const containerName =
-    job.containerName ?? (job.sandbox || job.sandboxProfile ? containerNameForJob(job.id, job.sandboxProfile ?? null) : null);
+    job.containerName ??
+    storedBeforeCleanup.containerName ??
+    (job.sandbox || job.sandboxProfile ? containerNameForJob(job.id, job.sandboxProfile ?? null) : null);
   if (containerName) {
     const removed = removeSandboxContainer(containerName);
     cancelled = cancelled || removed;
   }
 
+  const egressCleaned = cleanupEgressForJob({
+    jobId: job.id,
+    networkName: job.egressNetwork ?? storedBeforeCleanup.egressNetwork ?? null,
+    relayName: job.egressRelay ?? storedBeforeCleanup.egressRelay ?? null
+  });
+  cancelled = cancelled || egressCleaned.removedRelays.length > 0 || egressCleaned.removedNetworks.length > 0;
+
+  const { elapsed: _elapsed, progress: _progress, bucket: _bucket, ...cleanJob } = job;
   const record = { id: job.id, status: "cancelled", phase: "cancelled", pid: null, completedAt: nowIso() };
-  upsertJob(workspaceRoot, record);
+  const updated = updateJobRecord(
+    workspaceRoot,
+    job.id,
+    (current) => ({ ...cleanJob, ...current, ...record }),
+    { statePatch: record, createJobFile: true }
+  );
   // The journal only ever heard about a job from runTrackedJob, so a cancelled
   // or orphaned run stayed `running` there for good: it counted against the
   // success rate of every report and could never be corrected.
-  recordJobSafely({ ...job, ...(readStoredJob(workspaceRoot, job.id) ?? {}), ...record });
-  // Keep whatever the run already stored (partial output, session id) and only
-  // overlay the cancellation.
-  writeJobFile(workspaceRoot, job.id, {
-    ...job,
-    ...(readStoredJob(workspaceRoot, job.id) ?? {}),
-    ...record
-  });
+  recordJobSafely(updated.job);
 
-  return cancelled;
+  // If a prior cancel already stopped the process/container and only failed
+  // persisting the state record, retrying on the now-orphaned job succeeds once
+  // `cancelled` is durably recorded.
+  return cancelled || job.status === "orphaned";
 }
 
 async function commandCancel(argv, workspaceRoot) {

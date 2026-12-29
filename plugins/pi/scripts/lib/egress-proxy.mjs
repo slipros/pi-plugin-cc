@@ -11,7 +11,409 @@ import { emitWorkflowSpan, resolveTraceContext } from "./workflow-trace.mjs";
 export const DEFAULT_EGRESS_NETWORK_PREFIX = "pi-egress";
 export const DEFAULT_EGRESS_ALIAS = "egress-proxy";
 export const DEFAULT_EGRESS_PORT = 3128;
+export const EGRESS_LABEL = "pi-plugin-cc";
+export const EGRESS_JOB_LABEL = "pi-plugin-cc-job";
+export const EGRESS_ROLE_LABEL = "pi-plugin-cc-role";
+export const EGRESS_RELAY_ROLE = "egress-relay";
 const DEFAULT_RELAY_IMAGE = "pi-plugin-sandbox:latest";
+const DEFAULT_DOCKER_NETWORKS = new Set(["bridge", "host", "none"]);
+
+export function sanitizeEgressJobLabel(jobId) {
+  if (!jobId) {
+    return null;
+  }
+  const clean = String(jobId)
+    .replace(/[^a-zA-Z0-9_.-]/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 128);
+  return clean || null;
+}
+
+function parseDockerLabels(raw) {
+  const labels = {};
+  for (const part of String(raw ?? "").split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const eq = trimmed.indexOf("=");
+    if (eq === -1) {
+      labels[trimmed] = "";
+    } else {
+      labels[trimmed.slice(0, eq)] = trimmed.slice(eq + 1);
+    }
+  }
+  return labels;
+}
+
+function inspectJson(runDocker, args) {
+  const result = runDocker("docker", args, { encoding: "utf8" });
+  if (result.status !== 0) {
+    return null;
+  }
+  try {
+    return JSON.parse(String(result.stdout ?? "").trim());
+  } catch {
+    return null;
+  }
+}
+
+function resolveVerifiedLabels(rawLabels, inspectArgs, runDocker) {
+  const parsed = parseDockerLabels(rawLabels);
+  const raw = String(rawLabels ?? "");
+  // Docker `ps`/`network ls` format labels as comma-separated `k=v`, so an
+  // unrelated label containing `,pi-plugin-cc-role=...` or `,pi-plugin-cc-job=...`
+  // can spoof classification unless verified against JSON inspect output.
+  if (/,\s*pi-plugin-cc(?:-role|-job)?=/.test(raw)) {
+    const inspected = inspectJson(runDocker, inspectArgs);
+    if (inspected && typeof inspected === "object") {
+      return inspected;
+    }
+  }
+  return parsed;
+}
+
+export function listLabeledContainers(runDocker = spawnSync) {
+  const result = runDocker(
+    "docker",
+    [
+      "ps",
+      "-a",
+      "--filter",
+      `label=${EGRESS_LABEL}=1`,
+      "--format",
+      "{{.Names}}\t{{.Status}}\t{{.Image}}\t{{.Labels}}"
+    ],
+    { encoding: "utf8" }
+  );
+  if (result.status !== 0) {
+    return [];
+  }
+  return String(result.stdout ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [name, status, image, rawLabels] = line.split("\t");
+      const labels = name
+        ? resolveVerifiedLabels(rawLabels, ["inspect", "--format", "{{json .Config.Labels}}", name], runDocker)
+        : {};
+      return {
+        name,
+        status: status ?? "",
+        image: image ?? "",
+        labels,
+        isRelay: labels[EGRESS_ROLE_LABEL] === EGRESS_RELAY_ROLE,
+        jobLabel: labels[EGRESS_JOB_LABEL] || null
+      };
+    })
+    .filter((entry) => entry.name && entry.labels[EGRESS_LABEL] === "1");
+}
+
+export function listLabeledNetworks(runDocker = spawnSync) {
+  const result = runDocker(
+    "docker",
+    [
+      "network",
+      "ls",
+      "--filter",
+      `label=${EGRESS_LABEL}=1`,
+      "--format",
+      "{{.Name}}\t{{.Labels}}"
+    ],
+    { encoding: "utf8" }
+  );
+  if (result.status !== 0) {
+    return [];
+  }
+  return String(result.stdout ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [name, rawLabels] = line.split("\t");
+      const labels = name
+        ? resolveVerifiedLabels(rawLabels, ["network", "inspect", "--format", "{{json .Labels}}", name], runDocker)
+        : {};
+      return {
+        name,
+        labels,
+        jobLabel: labels[EGRESS_JOB_LABEL] || null
+      };
+    })
+    .filter(
+      (entry) =>
+        entry.name &&
+        !DEFAULT_DOCKER_NETWORKS.has(entry.name) &&
+        entry.labels[EGRESS_LABEL] === "1"
+    );
+}
+
+function removeDockerContainer(name, runDocker = spawnSync) {
+  if (!name) {
+    return false;
+  }
+  const result = runDocker("docker", ["rm", "-f", name], { stdio: "ignore" });
+  return result?.status === 0;
+}
+
+function removeDockerNetwork(name, runDocker = spawnSync) {
+  if (!name || DEFAULT_DOCKER_NETWORKS.has(name)) {
+    return false;
+  }
+  const result = runDocker("docker", ["network", "rm", name], { stdio: "ignore" });
+  return result?.status === 0;
+}
+
+/**
+ * Remove egress relay container(s) and internal network(s) belonging strictly
+ * to one job (`label pi-plugin-cc=1` + `label pi-plugin-cc-job=<sanitized>`).
+ * Saved `relayName` / `networkName` are verified against Docker labels so a
+ * stale or foreign resource is never touched. Idempotent across repeated calls.
+ */
+export function cleanupEgressForJob({ jobId, networkName = null, relayName = null } = {}, runDocker = spawnSync) {
+  const jobLabel = sanitizeEgressJobLabel(jobId);
+  const targetRelays = new Set();
+  const targetNetworks = new Set();
+
+  if (jobLabel) {
+    const relays = runDocker(
+      "docker",
+      [
+        "ps",
+        "-a",
+        "--filter",
+        `label=${EGRESS_LABEL}=1`,
+        "--filter",
+        `label=${EGRESS_ROLE_LABEL}=${EGRESS_RELAY_ROLE}`,
+        "--filter",
+        `label=${EGRESS_JOB_LABEL}=${jobLabel}`,
+        "--format",
+        "{{.Names}}\t{{.Labels}}"
+      ],
+      { encoding: "utf8" }
+    );
+    if (relays?.status === 0) {
+      for (const line of String(relays.stdout ?? "").split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const [name, rawLabels] = trimmed.split("\t");
+        const labels = name
+          ? resolveVerifiedLabels(rawLabels, ["inspect", "--format", "{{json .Config.Labels}}", name], runDocker)
+          : {};
+        if (
+          name &&
+          labels[EGRESS_LABEL] === "1" &&
+          labels[EGRESS_ROLE_LABEL] === EGRESS_RELAY_ROLE &&
+          labels[EGRESS_JOB_LABEL] === jobLabel
+        ) {
+          targetRelays.add(name);
+        }
+      }
+    }
+
+    const networks = runDocker(
+      "docker",
+      [
+        "network",
+        "ls",
+        "--filter",
+        `label=${EGRESS_LABEL}=1`,
+        "--filter",
+        `label=${EGRESS_JOB_LABEL}=${jobLabel}`,
+        "--format",
+        "{{.Name}}\t{{.Labels}}"
+      ],
+      { encoding: "utf8" }
+    );
+    if (networks?.status === 0) {
+      for (const line of String(networks.stdout ?? "").split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const [name, rawLabels] = trimmed.split("\t");
+        const labels = name
+          ? resolveVerifiedLabels(rawLabels, ["network", "inspect", "--format", "{{json .Labels}}", name], runDocker)
+          : {};
+        if (
+          name &&
+          !DEFAULT_DOCKER_NETWORKS.has(name) &&
+          labels[EGRESS_LABEL] === "1" &&
+          labels[EGRESS_JOB_LABEL] === jobLabel
+        ) {
+          targetNetworks.add(name);
+        }
+      }
+    }
+  }
+
+  if (relayName && !targetRelays.has(relayName)) {
+    const labels = inspectJson(runDocker, ["inspect", "--format", "{{json .Config.Labels}}", relayName]);
+    const ownerJob = labels?.[EGRESS_JOB_LABEL] || null;
+    if (
+      labels?.[EGRESS_LABEL] === "1" &&
+      labels?.[EGRESS_ROLE_LABEL] === EGRESS_RELAY_ROLE &&
+      Boolean(jobLabel && ownerJob === jobLabel)
+    ) {
+      targetRelays.add(relayName);
+    }
+  }
+
+  if (networkName && !DEFAULT_DOCKER_NETWORKS.has(networkName) && !targetNetworks.has(networkName)) {
+    const labels = inspectJson(runDocker, ["network", "inspect", "--format", "{{json .Labels}}", networkName]);
+    const ownerJob = labels?.[EGRESS_JOB_LABEL] || null;
+    if (labels?.[EGRESS_LABEL] === "1" && Boolean(jobLabel && ownerJob === jobLabel)) {
+      targetNetworks.add(networkName);
+    }
+  }
+
+  const removedRelays = [...targetRelays].filter((name) => removeDockerContainer(name, runDocker));
+  const removedNetworks = [...targetNetworks].filter((name) => removeDockerNetwork(name, runDocker));
+  return { removedRelays, removedNetworks };
+}
+
+/**
+ * Clean sandbox containers, orphan egress relays, and orphan internal networks
+ * strictly gated by `label pi-plugin-cc=1` (never touches unlabeled resources
+ * or third-party networks). Without `all`, active sandbox containers and any
+ * relay/network tied to an active job or live container are preserved.
+ */
+export function cleanSandboxResources({ all = false, activeJobs = [], keepStarting = false, runDocker = spawnSync } = {}) {
+  const containers = listLabeledContainers(runDocker);
+  const sandboxes = containers.filter((entry) => !entry.isRelay);
+  const relays = containers.filter((entry) => entry.isRelay);
+  const networks = listLabeledNetworks(runDocker);
+
+  if (all) {
+    const liveCount = sandboxes.filter((entry) => /^Up\b/i.test(String(entry.status ?? ""))).length;
+    const removed = sandboxes.map((entry) => entry.name).filter((name) => removeDockerContainer(name, runDocker));
+    const removedRelays = relays.map((entry) => entry.name).filter((name) => removeDockerContainer(name, runDocker));
+    const removedNetworks = networks.map((entry) => entry.name).filter((name) => removeDockerNetwork(name, runDocker));
+    return {
+      removed,
+      removedRelays,
+      removedNetworks,
+      live: [],
+      keptRelays: [],
+      keptNetworks: [],
+      killedLive: liveCount
+    };
+  }
+
+  const activeJobLabels = new Set();
+  const activeRelayNames = new Set();
+  const activeNetworkNames = new Set();
+  const activeContainerNames = new Set();
+
+  for (const job of activeJobs) {
+    const jobLabel = sanitizeEgressJobLabel(job?.id);
+    if (jobLabel) {
+      activeJobLabels.add(jobLabel);
+    }
+    if (job?.egressRelay) {
+      activeRelayNames.add(job.egressRelay);
+    }
+    if (job?.egressNetwork && !DEFAULT_DOCKER_NETWORKS.has(job.egressNetwork)) {
+      activeNetworkNames.add(job.egressNetwork);
+    }
+    if (job?.containerName) {
+      activeContainerNames.add(job.containerName);
+    }
+  }
+
+  const isUpStatus = (status) => /^Up\b/i.test(String(status ?? ""));
+  const isLiveOrStartingStatus = (status) => /^(?:Up|Created|Restarting)\b/i.test(String(status ?? ""));
+  const isActiveSandbox = (entry) =>
+    activeContainerNames.has(entry.name) || Boolean(entry.jobLabel && activeJobLabels.has(entry.jobLabel));
+
+  const liveSandboxes = sandboxes.filter(
+    (entry) =>
+      isUpStatus(entry.status) ||
+      (isLiveOrStartingStatus(entry.status) && (keepStarting || isActiveSandbox(entry)))
+  );
+  const stoppedSandboxes = sandboxes.filter((entry) => !liveSandboxes.includes(entry));
+
+  for (const live of liveSandboxes) {
+    if (live.jobLabel) {
+      activeJobLabels.add(live.jobLabel);
+    }
+    const attached = inspectJson(runDocker, ["inspect", "--format", "{{json .NetworkSettings.Networks}}", live.name]);
+    if (attached && typeof attached === "object") {
+      for (const netName of Object.keys(attached)) {
+        if (netName && !DEFAULT_DOCKER_NETWORKS.has(netName)) {
+          activeNetworkNames.add(netName);
+        }
+      }
+    }
+  }
+
+  const removed = stoppedSandboxes
+    .map((entry) => entry.name)
+    .filter((name) => removeDockerContainer(name, runDocker));
+  const removedContainerSet = new Set(removed);
+
+  const removedRelays = [];
+  const keptRelays = [];
+  for (const relay of relays) {
+    const isLiveOrStarting = isLiveOrStartingStatus(relay.status);
+    let keep = false;
+    if (isLiveOrStarting) {
+      keep =
+        (keepStarting && !isUpStatus(relay.status)) ||
+        Boolean(relay.jobLabel && activeJobLabels.has(relay.jobLabel)) ||
+        activeRelayNames.has(relay.name);
+      if (!keep) {
+        const attached = inspectJson(runDocker, ["inspect", "--format", "{{json .NetworkSettings.Networks}}", relay.name]);
+        if (attached === null || typeof attached !== "object") {
+          // Fail closed on transient `docker inspect` failures so a live relay is never deleted blindly.
+          keep = true;
+        } else {
+          keep = Object.keys(attached).some((netName) => activeNetworkNames.has(netName));
+        }
+      }
+    }
+    if (keep) {
+      keptRelays.push(relay.name);
+    } else if (removeDockerContainer(relay.name, runDocker)) {
+      removedRelays.push(relay.name);
+      removedContainerSet.add(relay.name);
+    }
+  }
+
+  const removedNetworks = [];
+  const keptNetworks = [];
+  for (const network of networks) {
+    let keep =
+      activeNetworkNames.has(network.name) ||
+      Boolean(network.jobLabel && activeJobLabels.has(network.jobLabel));
+    if (!keep) {
+      const attached = inspectJson(runDocker, ["network", "inspect", "--format", "{{json .Containers}}", network.name]);
+      if (attached === null || typeof attached !== "object") {
+        // Fail closed on transient `docker network inspect` failures.
+        keep = true;
+      } else {
+        keep = Object.values(attached).some((entry) => {
+          const attachedName = entry?.Name;
+          return attachedName && !removedContainerSet.has(attachedName);
+        });
+      }
+    }
+    if (keep) {
+      keptNetworks.push(network.name);
+    } else if (removeDockerNetwork(network.name, runDocker)) {
+      removedNetworks.push(network.name);
+    }
+  }
+
+  return {
+    removed,
+    removedRelays,
+    removedNetworks,
+    live: liveSandboxes.map((entry) => entry.name),
+    keptRelays,
+    keptNetworks,
+    killedLive: 0
+  };
+}
 const MAX_BLOCKED_LOG = 50;
 const EXTERNAL_TIMEOUT_MS = 300_000;
 const LOCAL_TUNNEL_TIMEOUT_MS = 600_000;
@@ -535,15 +937,21 @@ export function verifyInternalNetwork(networkName, runDocker = spawnSync) {
   return { exists: true, internal: String(inspect.stdout ?? "").trim() === "true" };
 }
 
-function ensureInternalNetwork(networkName) {
-  const info = verifyInternalNetwork(networkName);
+function ensureInternalNetwork(networkName, { jobId = null, runDocker = spawnSync } = {}) {
+  const info = verifyInternalNetwork(networkName, runDocker);
   if (info.exists) {
     if (!info.internal) {
       throw new Error(`Docker network ${networkName} exists but is NOT --internal; refusing to attach agent.`);
     }
     return false;
   }
-  const create = spawnSync("docker", ["network", "create", "--internal", networkName], {
+  const args = ["network", "create", "--internal", "--label", `${EGRESS_LABEL}=1`];
+  const jobLabel = sanitizeEgressJobLabel(jobId);
+  if (jobLabel) {
+    args.push("--label", `${EGRESS_JOB_LABEL}=${jobLabel}`);
+  }
+  args.push(networkName);
+  const create = runDocker("docker", args, {
     encoding: "utf8"
   });
   if (create.status !== 0) {
@@ -552,21 +960,50 @@ function ensureInternalNetwork(networkName) {
   return true;
 }
 
-function removeNetwork(networkName) {
-  spawnSync("docker", ["network", "rm", networkName], { stdio: "ignore" });
+function removeNetwork(networkName, runDocker = spawnSync, { onWarning = null, trace = null, jobId = null } = {}) {
+  if (removeDockerNetwork(networkName, runDocker)) {
+    return true;
+  }
+  if (!verifyInternalNetwork(networkName, runDocker).exists) {
+    return true;
+  }
+  // Retry once in case endpoint teardown lagged right after `docker rm -f`.
+  if (removeDockerNetwork(networkName, runDocker)) {
+    return true;
+  }
+  const message = `Failed to remove egress Docker network ${networkName}; run \`sandbox clean\` to remove leftovers.`;
+  emitWorkflowSpan({
+    component: "egress_proxy",
+    op: "cleanup_network_failed",
+    status: "error",
+    traceId: trace?.traceId,
+    parentSpanId: trace?.parentSpanId,
+    error: message,
+    attrs: {
+      job_id: jobId || "",
+      network: networkName
+    }
+  });
+  try {
+    onWarning?.(message);
+  } catch {
+    // Cleanup warnings must not mask primary errors or abort proxy shutdown.
+  }
+  return false;
 }
 
 function runSuffix(jobId) {
   const rand = crypto.randomBytes(4).toString("hex");
-  if (!jobId) {
+  const clean = sanitizeEgressJobLabel(jobId);
+  if (!clean) {
     return `${process.pid}-${rand}`;
   }
-  const clean = String(jobId).replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 23);
-  return `${clean}-${rand}`;
+  return `${clean.slice(0, 23)}-${rand}`;
 }
 
-function startEgressRelay({ network, alias = DEFAULT_EGRESS_ALIAS, targetPort, image = DEFAULT_RELAY_IMAGE, suffix }) {
+function startEgressRelay({ network, alias = DEFAULT_EGRESS_ALIAS, targetPort, image = DEFAULT_RELAY_IMAGE, suffix, jobId = null, runDocker = spawnSync }) {
   const containerName = `pi-egress-relay-${suffix}`;
+  const jobLabel = sanitizeEgressJobLabel(jobId);
   // Bind strictly inside the internal network interface so sibling containers on
   // the default `bridge` network cannot reach this run's egress proxy or its
   // host/credential/git ports.
@@ -621,49 +1058,51 @@ process.on("SIGTERM", () => process.exit(0));
 
   // Create first (attached to bridge for host.docker.internal), then connect to
   // the per-run internal network so we know its exact internal IP before starting.
-  const create = spawnSync(
-    "docker",
-    [
-      "create",
-      "--rm",
-      "--init",
-      "--name",
-      containerName,
-      "--label",
-      "pi-plugin-cc=1",
-      "--label",
-      "pi-plugin-cc-role=egress-relay",
-      "--cap-drop=ALL",
-      "--read-only",
-      "--tmpfs",
-      "/tmp:rw,noexec,nosuid,size=8m",
-      "--pids-limit=64",
-      "--memory=128m",
-      "--network",
-      "bridge",
-      "--entrypoint",
-      "sh",
-      image,
-      "-c",
-      `node -e '${relayScript.replace(/'/g, "'\\''")}'`
-    ],
-    { encoding: "utf8" }
+  const createArgs = [
+    "create",
+    "--rm",
+    "--init",
+    "--name",
+    containerName,
+    "--label",
+    `${EGRESS_LABEL}=1`,
+    "--label",
+    `${EGRESS_ROLE_LABEL}=${EGRESS_RELAY_ROLE}`
+  ];
+  if (jobLabel) {
+    createArgs.push("--label", `${EGRESS_JOB_LABEL}=${jobLabel}`);
+  }
+  createArgs.push(
+    "--cap-drop=ALL",
+    "--read-only",
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,size=8m",
+    "--pids-limit=64",
+    "--memory=128m",
+    "--network",
+    "bridge",
+    "--entrypoint",
+    "sh",
+    image,
+    "-c",
+    `node -e '${relayScript.replace(/'/g, "'\\''")}'`
   );
+  const create = runDocker("docker", createArgs, { encoding: "utf8" });
   if (create.status !== 0) {
     throw new Error(`Failed to create egress relay container: ${create.stderr?.trim() || create.stdout?.trim()}`);
   }
-  const connect = spawnSync(
+  const connect = runDocker(
     "docker",
     ["network", "connect", "--alias", alias, network, containerName],
     { encoding: "utf8" }
   );
   if (connect.status !== 0) {
-    spawnSync("docker", ["rm", "-f", containerName], { stdio: "ignore" });
+    removeDockerContainer(containerName, runDocker);
     throw new Error(`Failed to attach egress relay to ${network}: ${connect.stderr?.trim() || connect.stdout?.trim()}`);
   }
-  const start = spawnSync("docker", ["start", containerName], { encoding: "utf8" });
+  const start = runDocker("docker", ["start", containerName], { encoding: "utf8" });
   if (start.status !== 0) {
-    spawnSync("docker", ["rm", "-f", containerName], { stdio: "ignore" });
+    removeDockerContainer(containerName, runDocker);
     throw new Error(`Failed to start egress relay container: ${start.stderr?.trim() || start.stdout?.trim()}`);
   }
   // Wait for the relay server to actually bind and write /tmp/relay.ready so
@@ -671,30 +1110,35 @@ process.on("SIGTERM", () => process.exit(0));
   const readyDeadline = Date.now() + 5000;
   let relayReady = false;
   while (Date.now() < readyDeadline) {
-    const probe = spawnSync("docker", ["exec", containerName, "test", "-f", "/tmp/relay.ready"], {
+    const probe = runDocker("docker", ["exec", containerName, "test", "-f", "/tmp/relay.ready"], {
       stdio: "ignore"
     });
     if (probe.status === 0) {
       relayReady = true;
       break;
     }
-    const state = spawnSync("docker", ["inspect", "-f", "{{.State.Running}}", containerName], {
+    const state = runDocker("docker", ["inspect", "-f", "{{.State.Running}}", containerName], {
       encoding: "utf8"
     });
-    if (state.status !== 0 || state.stdout.trim() !== "true") {
+    if (state.status !== 0 || String(state.stdout ?? "").trim() !== "true") {
       break;
     }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   }
   if (!relayReady) {
-    spawnSync("docker", ["rm", "-f", containerName], { stdio: "ignore" });
+    removeDockerContainer(containerName, runDocker);
     throw new Error(`Egress relay container ${containerName} failed to become ready on port ${DEFAULT_EGRESS_PORT}`);
   }
+  let relayClosed = false;
   return {
     containerName,
     proxyUrl: `http://${alias}:${DEFAULT_EGRESS_PORT}`,
     close: () => {
-      spawnSync("docker", ["rm", "-f", containerName], { stdio: "ignore" });
+      if (relayClosed) {
+        return;
+      }
+      relayClosed = true;
+      removeDockerContainer(containerName, runDocker);
     }
   };
 }
@@ -718,7 +1162,7 @@ function portFromUrl(urlString) {
 export async function openEgressProxy(
   sandbox,
   onProgress,
-  { credentialProxy = null, gitProxy = null, jobId = null, extraAllowHosts = [] } = {}
+  { credentialProxy = null, gitProxy = null, jobId = null, extraAllowHosts = [], runDocker = spawnSync, signal = null } = {}
 ) {
   if (!sandbox || sandbox.mode === "none" || sandbox === false) {
     return null;
@@ -726,6 +1170,9 @@ export async function openEgressProxy(
   const policy = activeEgressPolicy(sandbox);
   if (!policy) {
     return null;
+  }
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
   }
   const allowSet = new Set(policy.allow);
   for (const raw of extraAllowHosts ?? []) {
@@ -754,21 +1201,38 @@ export async function openEgressProxy(
     jobId,
     onWarning: (message) => onProgress?.({ phase: "working", message })
   });
+  if (signal?.aborted) {
+    await proxy.close();
+    throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+  }
+  const trace = resolveTraceContext(jobId);
+  const warn = (message) => {
+    try {
+      onProgress?.({ phase: "working", message });
+    } catch {
+      // Do not break egress setup/cleanup if progress callback throws.
+    }
+  };
   let createdNetwork = false;
   let relay = null;
   try {
-    createdNetwork = ensureInternalNetwork(networkName);
+    createdNetwork = ensureInternalNetwork(networkName, { jobId: perRunNetwork ? jobId : null, runDocker });
     relay = startEgressRelay({
       network: networkName,
       alias: DEFAULT_EGRESS_ALIAS,
       targetPort: proxy.port,
       image: policy.relayImage || sandbox.image || DEFAULT_RELAY_IMAGE,
-      suffix
+      suffix,
+      jobId,
+      runDocker
     });
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+    }
   } catch (err) {
     relay?.close();
     if (createdNetwork && perRunNetwork) {
-      removeNetwork(networkName);
+      removeNetwork(networkName, runDocker, { onWarning: warn, trace, jobId });
     }
     await proxy.close();
     throw err;
@@ -781,33 +1245,39 @@ export async function openEgressProxy(
   } catch {
     // Do not leak relay/network if progress callback throws.
   }
-  const trace = resolveTraceContext(jobId);
+  let closePromise = null;
   return {
     network: networkName,
+    relayContainer: relay.containerName,
     proxyUrl: relay.proxyUrl,
     port: proxy.port,
     stats: proxy.stats,
-    close: async () => {
-      const s = proxy.stats();
-      emitWorkflowSpan({
-        component: "egress_proxy",
-        op: "summary",
-        status: s.blocked > 0 ? "blocked" : "ok",
-        traceId: trace.traceId,
-        parentSpanId: trace.parentSpanId,
-        attrs: {
-          job_id: jobId || "",
-          network: networkName,
-          allowed: s.allowed,
-          blocked: s.blocked,
-          blocked_hosts: s.blockedHosts.slice(0, 10)
-        }
-      });
-      relay?.close();
-      if (createdNetwork && perRunNetwork) {
-        removeNetwork(networkName);
+    close: () => {
+      if (!closePromise) {
+        closePromise = (async () => {
+          const s = proxy.stats();
+          emitWorkflowSpan({
+            component: "egress_proxy",
+            op: "summary",
+            status: s.blocked > 0 ? "blocked" : "ok",
+            traceId: trace.traceId,
+            parentSpanId: trace.parentSpanId,
+            attrs: {
+              job_id: jobId || "",
+              network: networkName,
+              allowed: s.allowed,
+              blocked: s.blocked,
+              blocked_hosts: s.blockedHosts.slice(0, 10)
+            }
+          });
+          relay?.close();
+          if (createdNetwork && perRunNetwork) {
+            removeNetwork(networkName, runDocker, { onWarning: warn, trace, jobId });
+          }
+          await proxy.close();
+        })();
       }
-      await proxy.close();
+      return closePromise;
     }
   };
 }

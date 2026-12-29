@@ -39,9 +39,32 @@ export const PROXY_SETTLE_MS = resolveSettleMs();
  * A no-op when the run has no proxy: the wait exists for the hop into the
  * container, not for the host.
  */
-export async function settleProxyPorts(...proxies) {
-  if (!proxies.some(Boolean) || PROXY_SETTLE_MS <= 0) {
+export async function settleProxyPorts(...args) {
+  let signal = null;
+  let proxies = args;
+  const last = args.at(-1);
+  if (last && typeof last === "object" && Object.hasOwn(last, "signal") && typeof last.close !== "function") {
+    signal = last.signal ?? null;
+    proxies = args.slice(0, -1);
+  }
+  if (!proxies.some(Boolean)) {
     return;
   }
-  await new Promise((resolve) => setTimeout(resolve, PROXY_SETTLE_MS));
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+  }
+  if (PROXY_SETTLE_MS <= 0) {
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, PROXY_SETTLE_MS);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

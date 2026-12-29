@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 process.env.PI_PLUGIN_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pi-journal-detached-")), "jobs.db");
 
-const { takeDetachedPrompt } = await import("../plugins/pi/scripts/pi-companion.mjs");
+const { detachBackgroundRun, takeDetachedPrompt } = await import("../plugins/pi/scripts/pi-companion.mjs");
 const state = await import("../plugins/pi/scripts/lib/state.mjs");
 
 const PROMPT_ENV = "PI_PLUGIN_PROMPT_FILE";
@@ -186,5 +186,99 @@ test("evicting a job clears the task text it was handed", () => {
     });
 
     assert.equal(fs.existsSync(file), false, "a killed child must not leave the task behind forever");
+  });
+});
+
+test("F-223: detachBackgroundRun never rolls back non-pending state.json or jobFile when the other is stale", () => {
+  withWorkspace((workspaceRoot) => {
+    const fakeSpawn = () => ({ pid: 424242, unref() {} });
+    const silentOut = { write() {} };
+    const settings = { model: "test/model", presetName: null, sandboxLabel: null };
+
+    // 1. state.json is completed while jobFile is still pending (desync after state-first commit).
+    const jobDone = "job-state-completed";
+    state.updateJobRecord(
+      workspaceRoot,
+      jobDone,
+      { id: jobDone, status: "completed", phase: "done", pid: null, completedAt: "2026-12-29T00:00:00.000Z" },
+      { createJobFile: true }
+    );
+    state.writeJobFile(workspaceRoot, jobDone, { id: jobDone, status: "pending" });
+
+    detachBackgroundRun({
+      kind: "delegate",
+      workspaceRoot,
+      jobId: jobDone,
+      title: "stale parent",
+      prompt: "task",
+      settings,
+      spawnFn: fakeSpawn,
+      stdout: silentOut
+    });
+
+    const stateDone = state.listJobs(workspaceRoot).find((j) => j.id === jobDone);
+    assert.equal(stateDone.status, "completed");
+    assert.equal(stateDone.phase, "done");
+    assert.equal(state.readJobFile(state.resolveJobFile(workspaceRoot, jobDone)).status, "pending");
+
+    // 2. state.json is running while jobFile is still pending.
+    const jobRunning = "job-state-running";
+    state.updateJobRecord(
+      workspaceRoot,
+      jobRunning,
+      { id: jobRunning, status: "running", phase: "working", pid: 1111 },
+      { createJobFile: true }
+    );
+    state.writeJobFile(workspaceRoot, jobRunning, { id: jobRunning, status: "pending" });
+
+    detachBackgroundRun({
+      kind: "delegate",
+      workspaceRoot,
+      jobId: jobRunning,
+      title: "stale parent",
+      prompt: "task",
+      settings,
+      spawnFn: fakeSpawn,
+      stdout: silentOut
+    });
+
+    const stateRunning = state.listJobs(workspaceRoot).find((j) => j.id === jobRunning);
+    assert.equal(stateRunning.status, "running");
+    assert.equal(stateRunning.pid, 1111);
+
+    // 3. jobFile is completed while state.json is pending.
+    const jobFileDone = "job-file-completed";
+    state.updateJobRecord(workspaceRoot, jobFileDone, { id: jobFileDone, status: "pending" }, { createJobFile: true });
+    state.writeJobFile(workspaceRoot, jobFileDone, { id: jobFileDone, status: "completed", phase: "done" });
+
+    detachBackgroundRun({
+      kind: "delegate",
+      workspaceRoot,
+      jobId: jobFileDone,
+      title: "stale parent",
+      prompt: "task",
+      settings,
+      spawnFn: fakeSpawn,
+      stdout: silentOut
+    });
+
+    assert.equal(state.listJobs(workspaceRoot).find((j) => j.id === jobFileDone).status, "pending");
+    assert.equal(state.readJobFile(state.resolveJobFile(workspaceRoot, jobFileDone)).status, "completed");
+
+    // 4. Positive control: fresh job writes pending to both state.json and jobFile.
+    const jobFresh = "job-fresh";
+    detachBackgroundRun({
+      kind: "delegate",
+      workspaceRoot,
+      jobId: jobFresh,
+      title: "fresh run",
+      prompt: "task",
+      settings,
+      spawnFn: fakeSpawn,
+      stdout: silentOut
+    });
+
+    assert.equal(state.listJobs(workspaceRoot).find((j) => j.id === jobFresh).status, "pending");
+    assert.equal(state.readJobFile(state.resolveJobFile(workspaceRoot, jobFresh)).status, "pending");
   });
 });

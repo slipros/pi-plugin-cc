@@ -911,36 +911,73 @@ function writeProxyModels(hostAgentDir, sandbox) {
  * protects the host from the agent, not the credentials. Handing over one entry
  * makes a compromised run cost one key instead of the whole set.
  *
- * Falls back to the whole file when the provider is unknown, which cannot
- * happen for a preset that names its model, and is better than a run failing to
- * authenticate at all.
+ * Strictly fail-closed (D-09): never falls back to mounting the full host
+ * `auth.json`. Any missing/invalid provider, unreadable/malformed file,
+ * prototype-key lookup, empty entry, or slice write error throws without
+ * leaking secret values.
  */
-function resolveCredentialsMount(hostAgentDir, provider) {
+export function resolveCredentialsMount(hostAgentDir, provider) {
+  if (typeof provider !== "string" || !provider.trim()) {
+    throw new Error(
+      "Cannot prepare sandbox credentials without an explicit provider. " +
+        "Set --provider or use a provider/model id (falling back to the full auth.json is disabled)."
+    );
+  }
   const source = path.join(hostAgentDir, "auth.json");
-  if (!fs.existsSync(source)) {
-    return null;
-  }
-  if (!provider) {
-    return source;
-  }
-  let entry;
+  let raw;
   try {
-    entry = JSON.parse(fs.readFileSync(source, "utf8"))?.[provider];
+    raw = fs.readFileSync(source, "utf8");
+  } catch (error) {
+    throw new Error(
+      `Cannot read host credentials file (${error?.code ?? "read error"}). ` +
+        "Refusing to start sandbox without a per-provider credential slice."
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
   } catch {
-    return source;
+    throw new Error(
+      "Host credentials file contains invalid JSON. " +
+        "Refusing to start sandbox without a valid per-provider credential slice."
+    );
   }
-  if (!entry) {
-    return source;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      "Host credentials file must contain a JSON object. " +
+        "Refusing to start sandbox without a valid per-provider credential slice."
+    );
   }
+  if (!Object.hasOwn(parsed, provider)) {
+    throw new Error(
+      `Host credentials file has no entry for provider "${provider}". ` +
+        "Refusing to fall back to the full auth.json."
+    );
+  }
+  const entry = parsed[provider];
+  if (
+    entry === null ||
+    entry === undefined ||
+    (typeof entry === "string" && !entry.trim()) ||
+    (typeof entry === "object" && Object.keys(entry).length === 0)
+  ) {
+    throw new Error(
+      `Host credentials entry for provider "${provider}" is empty. ` +
+        "Refusing to fall back to the full auth.json."
+    );
+  }
+  const dir = path.join(os.tmpdir(), "pi-companion", "auth");
+  const slice = path.join(dir, `${provider.replace(/[^a-zA-Z0-9_.-]+/g, "-")}.${process.pid}.json`);
   try {
-    const dir = path.join(os.tmpdir(), "pi-companion", "auth");
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const slice = path.join(dir, `${provider.replace(/[^a-zA-Z0-9_.-]+/g, "-")}.${process.pid}.json`);
     fs.writeFileSync(slice, JSON.stringify({ [provider]: entry }), { encoding: "utf8", mode: 0o600 });
-    return slice;
-  } catch {
-    return source;
+  } catch (error) {
+    throw new Error(
+      `Cannot write per-provider credential slice for "${provider}" (${error?.code ?? "write error"}). ` +
+        "Refusing to fall back to the full auth.json."
+    );
   }
+  return slice;
 }
 
 /**
@@ -1356,7 +1393,7 @@ export function describeSlotUsage(sandbox) {
  *
  * @returns {Promise<{waitedMs: number, slots: number|null}>}
  */
-export async function awaitSandboxSlot(sandbox, { timeoutMs = 900_000, onProgress = null, pollMs = 2000 } = {}) {
+export async function awaitSandboxSlot(sandbox, { timeoutMs = 900_000, onProgress = null, pollMs = 2000, signal = null } = {}) {
   const limit = slotLimitOf(sandbox);
   // Slots belong to a pool when the profile names one, and to the profile
   // otherwise. A pool is what a shared provider needs: several profiles hitting
@@ -1370,12 +1407,21 @@ export async function awaitSandboxSlot(sandbox, { timeoutMs = 900_000, onProgres
     return { waitedMs: 0, slots: null, release: () => {} };
   }
 
+  const abortError = () =>
+    signal?.reason instanceof Error ? signal.reason : new Error("Interrupted while waiting for a sandbox slot.");
+
   const startedAt = Date.now();
   const scopeKey = slotScopeKey(scope.label, scope.value);
   let announced = false;
   for (;;) {
+    if (signal?.aborted) {
+      throw abortError();
+    }
     const running = countRunningForLabel(scope.label, scope.value) + countReservations(scopeKey);
     if (running < limit) {
+      if (signal?.aborted) {
+        throw abortError();
+      }
       // Claimed before returning, so the next run counts this one even though
       // its container does not exist yet.
       return { waitedMs: Date.now() - startedAt, slots: limit - running, release: reserveSlot(scopeKey) };
@@ -1393,7 +1439,21 @@ export async function awaitSandboxSlot(sandbox, { timeoutMs = 900_000, onProgres
         message: `Waiting for a free slot: ${scope.what} is at its limit of ${limit}.`
       });
     }
-    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    await new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortError());
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(waitTimer);
+        reject(abortError());
+      };
+      const waitTimer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, pollMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 }
 

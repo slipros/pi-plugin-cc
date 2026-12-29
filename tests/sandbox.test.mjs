@@ -16,6 +16,7 @@ import {
   resolveLaunch,
   sandboxMountGaps,
   sandboxRunWarnings,
+  resolveCredentialsMount,
   sessionDirFor,
   venvGuardMounts,
   runConfigDirProblem,
@@ -80,7 +81,7 @@ test("an unknown mode is rejected instead of silently ignored", () => {
 
 test("docker run mounts the workspace and keeps the agent dir container-local", () => {
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox("docker"),
+    sandbox: normalizeSandbox({ mode: "docker", auth: false }),
     piArgs: ["--mode", "rpc"],
     cwd: "/home/me/project",
     containerName: "pi-plugin-job",
@@ -109,7 +110,7 @@ test("the workspace keeps its own directory name inside the container", () => {
   // something else or nothing at all.
   for (const cwd of ["/srv/advertising-api", "/home/me/work/lk-api/"]) {
     const args = buildDockerRunArgs({
-      sandbox: normalizeSandbox("docker"),
+      sandbox: normalizeSandbox({ mode: "docker", auth: false }),
       cwd,
       identity: IDENTITY,
       homeDir: "/nonexistent-home",
@@ -134,7 +135,7 @@ test("agentDir host shares the host agent directory instead of a volume", () => 
 
 test("only environment variables that are actually set are forwarded", () => {
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox({ env: ["ANTHROPIC_API_KEY", "MISSING_KEY"] }),
+    sandbox: normalizeSandbox({ env: ["ANTHROPIC_API_KEY", "MISSING_KEY"], auth: false }),
     cwd: "/work",
     identity: IDENTITY,
     homeDir: "/nonexistent-home",
@@ -146,7 +147,7 @@ test("only environment variables that are actually set are forwarded", () => {
 
 test("extra mounts and raw docker arguments are passed through", () => {
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox({ mounts: ["/data:/data:ro"], args: ["--memory=2g"] }),
+    sandbox: normalizeSandbox({ mounts: ["/data:/data:ro"], args: ["--memory=2g"], auth: false }),
     cwd: "/work",
     identity: IDENTITY,
     homeDir: "/nonexistent-home",
@@ -159,7 +160,7 @@ test("extra mounts and raw docker arguments are passed through", () => {
 
 test("user root drops the --user flag so the container keeps its own uid", () => {
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox({ user: "root" }),
+    sandbox: normalizeSandbox({ user: "root", auth: false }),
     cwd: "/work",
     identity: IDENTITY,
     homeDir: "/nonexistent-home",
@@ -181,7 +182,7 @@ test("without a sandbox the launch is plain pi", () => {
 
 test("a sandboxed launch runs docker and names the container after the job", () => {
   const launch = resolveLaunch({
-    sandbox: normalizeSandbox("docker"),
+    sandbox: normalizeSandbox({ mode: "docker", auth: false }),
     binary: "pi",
     piArgs: ["--mode", "rpc"],
     cwd: "/work",
@@ -237,7 +238,7 @@ test("custom provider definitions come along, so the sandbox sees the same model
     fs.mkdirSync(path.dirname(modelsFile), { recursive: true });
     fs.writeFileSync(modelsFile, "{}\n", "utf8");
 
-    assert.ok(mounts(build(normalizeSandbox("docker"))).includes(`${modelsFile}:/pi-agent/models.json:ro`));
+    assert.ok(mounts(build(normalizeSandbox({ mode: "docker", auth: false }))).includes(`${modelsFile}:/pi-agent/models.json:ro`));
     assert.ok(
       mounts(build(normalizeSandbox({ auth: false }))).includes(`${modelsFile}:/pi-agent/models.json:ro`),
       "provider definitions are configuration, not credentials, so auth: false keeps them"
@@ -247,32 +248,166 @@ test("custom provider definitions come along, so the sandbox sees the same model
   }
 });
 
-test("the host auth file is mounted read-only, and only when it exists", () => {
+test("resolveCredentialsMount and buildDockerRunArgs fail closed without leaking secrets (D-09)", () => {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sandbox-test-"));
-  const build = () =>
-    buildDockerRunArgs({
-      sandbox: normalizeSandbox("docker"),
-      cwd: "/work",
-      identity: IDENTITY,
-      homeDir,
-      env: {}
-    });
+  const agentDir = path.join(homeDir, ".pi", "agent");
+  const authFile = path.join(agentDir, "auth.json");
+  const SECRET_A = "sk-ant-SECRET-PROVIDER-A-123456";
+  const SECRET_B = "sk-openai-SECRET-PROVIDER-B-987654";
+  const build = (sandbox) =>
+    buildDockerRunArgs({ sandbox, cwd: "/work", identity: IDENTITY, homeDir, env: {} });
 
-  try {
-    const authFile = path.join(homeDir, ".pi", "agent", "auth.json");
-    assert.ok(!mounts(build()).some((mount) => mount.includes("auth.json")));
+  withTmpdir((tmpDir) => {
+    try {
+      // Missing/blank/non-string provider fails before reading auth.json.
+      for (const badProvider of [null, undefined, "", "   ", 42, {}]) {
+        assert.throws(() => resolveCredentialsMount(agentDir, badProvider), /explicit provider/i);
+        assert.throws(
+          () => build(normalizeSandbox({ mode: "docker", auth: true, provider: badProvider })),
+          /explicit provider/i
+        );
+      }
 
-    fs.mkdirSync(path.dirname(authFile), { recursive: true });
-    fs.writeFileSync(authFile, "{}\n", "utf8");
-    assert.ok(mounts(build()).includes(`${authFile}:/pi-agent/auth.json:ro`));
-  } finally {
-    fs.rmSync(homeDir, { recursive: true, force: true });
-  }
+      // Missing auth.json fails closed even when provider is named.
+      assert.throws(() => resolveCredentialsMount(agentDir, "anthropic"), /Cannot read host credentials file/i);
+      assert.throws(
+        () => build(normalizeSandbox({ mode: "docker", auth: true, provider: "anthropic" })),
+        /Cannot read host credentials file/i
+      );
+
+      // Invalid JSON fails closed and never leaks raw file content.
+      fs.mkdirSync(agentDir, { recursive: true });
+      fs.writeFileSync(authFile, `{"anthropic":"${SECRET_A}"`, "utf8");
+      assert.throws(
+        () => resolveCredentialsMount(agentDir, "anthropic"),
+        (err) => /invalid JSON/i.test(err.message) && !err.message.includes(SECRET_A)
+      );
+
+      // Non-object top-level JSON fails closed.
+      for (const payload of ["null", "[]", '"token"', "123"]) {
+        fs.writeFileSync(authFile, payload, "utf8");
+        assert.throws(() => resolveCredentialsMount(agentDir, "anthropic"), /must contain a JSON object/i);
+      }
+
+      // Valid multi-provider file: prototype keys, missing key, and empty entries fail closed.
+      fs.writeFileSync(
+        authFile,
+        JSON.stringify({
+          anthropic: { type: "api_key", key: SECRET_A },
+          openai: { type: "api_key", key: SECRET_B },
+          emptyObj: {},
+          emptyStr: "   ",
+          emptyStrZero: "",
+          nullVal: null
+        }),
+        "utf8"
+      );
+      for (const protoKey of ["constructor", "toString", "hasOwnProperty", "valueOf", "__proto__"]) {
+        assert.throws(
+          () => resolveCredentialsMount(agentDir, protoKey),
+          (err) =>
+            /no entry for provider/i.test(err.message) &&
+            !err.message.includes(SECRET_A) &&
+            !err.message.includes(SECRET_B) &&
+            !(err.stack || "").includes(SECRET_A)
+        );
+      }
+      assert.throws(
+        () => resolveCredentialsMount(agentDir, "missing-provider"),
+        (err) => /no entry for provider/i.test(err.message) && !err.message.includes(SECRET_A) && !err.message.includes(SECRET_B)
+      );
+      for (const emptyProvider of ["emptyObj", "emptyStr", "emptyStrZero", "nullVal"]) {
+        assert.throws(() => resolveCredentialsMount(agentDir, emptyProvider), /is empty/i);
+      }
+
+      // Default docker sandbox (auth: true, provider omitted) and resolveLaunch fail closed instead of mounting full auth.json.
+      assert.throws(
+        () => build(normalizeSandbox("docker")),
+        /explicit provider/i
+      );
+      assert.throws(
+        () =>
+          resolveLaunch({
+            sandbox: normalizeSandbox({ mode: "docker", auth: true, provider: null }),
+            binary: "pi",
+            piArgs: [],
+            cwd: "/work",
+            jobId: "j-null-provider",
+            identity: IDENTITY,
+            homeDir,
+            env: {}
+          }),
+        /explicit provider/i
+      );
+      assert.throws(
+        () =>
+          resolveLaunch({
+            sandbox: normalizeSandbox({ mode: "docker", auth: true, provider: "missing-provider" }),
+            binary: "pi",
+            piArgs: [],
+            cwd: "/work",
+            jobId: "j-missing-provider",
+            identity: IDENTITY,
+            homeDir,
+            env: {}
+          }),
+        /no entry for provider/i
+      );
+
+      // Valid provider: mounts only the per-provider slice, never full auth.json.
+      const args = build(normalizeSandbox({ mode: "docker", auth: true, provider: "anthropic" }));
+      const authMount = mounts(args).find((mount) => mount.endsWith(":/pi-agent/auth.json:ro"));
+      assert.ok(authMount, "per-provider slice mount must be present");
+      const slicePath = authMount.slice(0, authMount.indexOf(":/pi-agent/auth.json:ro"));
+      assert.notEqual(slicePath, authFile, "must never mount full host auth.json");
+      const sliceContent = fs.readFileSync(slicePath, "utf8");
+      assert.deepEqual(JSON.parse(sliceContent), { anthropic: { type: "api_key", key: SECRET_A } });
+      assert.ok(!sliceContent.includes(SECRET_B), "other provider secrets must be excluded");
+      assert.equal(fs.statSync(slicePath).mode & 0o777, 0o600, "slice file must be owner-only");
+
+      // Slice write failure fails closed without falling back to full auth.json.
+      // Use a provider whose slice file does not exist yet so 0o500 blocks O_CREAT (EACCES).
+      // Guard against UID 0 (Docker CI), where chmod 0o500 does not trigger EACCES.
+      if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+        const authSliceDir = path.join(tmpDir, "pi-companion", "auth");
+        fs.chmodSync(authSliceDir, 0o500);
+        try {
+          assert.throws(
+            () => resolveCredentialsMount(agentDir, "openai"),
+            (err) =>
+              /Cannot write per-provider credential slice/i.test(err.message) &&
+              !err.message.includes(SECRET_A) &&
+              !err.message.includes(SECRET_B)
+          );
+        } finally {
+          fs.chmodSync(authSliceDir, 0o700);
+        }
+      }
+
+      // Unreadable host auth.json (EACCES) fails closed without leaking secrets (S-14).
+      if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+        fs.chmodSync(authFile, 0o000);
+        try {
+          assert.throws(
+            () => resolveCredentialsMount(agentDir, "openai"),
+            (err) =>
+              /Cannot read host credentials file/i.test(err.message) &&
+              !err.message.includes(SECRET_A) &&
+              !err.message.includes(SECRET_B)
+          );
+        } finally {
+          fs.chmodSync(authFile, 0o600);
+        }
+      }
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
 });
 
 test("an env entry with a value is set, not forwarded from the host", () => {
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox({ env: ["PATH=/gobin:/usr/bin", "HOME_ONLY_ON_HOST"] }),
+    sandbox: normalizeSandbox({ env: ["PATH=/gobin:/usr/bin", "HOME_ONLY_ON_HOST"], auth: false }),
     cwd: "/work",
     identity: IDENTITY,
     homeDir: "/nonexistent-home",
@@ -284,7 +419,7 @@ test("an env entry with a value is set, not forwarded from the host", () => {
 
 test("a mount can name the host side with ~", () => {
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox({ mounts: ["~/go/bin:/gobin:ro"] }),
+    sandbox: normalizeSandbox({ mounts: ["~/go/bin:/gobin:ro"], auth: false }),
     cwd: "/work",
     identity: IDENTITY,
     homeDir: "/home/me",
@@ -353,7 +488,7 @@ test("an unknown profile name lists the profiles that do exist", () => {
 
 test("profile tooling reaches docker as mounts and environment, not as pi flags", () => {
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox("go", PROFILES),
+    sandbox: { ...normalizeSandbox("go", PROFILES), auth: false },
     piArgs: ["--mode", "rpc"],
     cwd: "/work",
     identity: IDENTITY,
@@ -404,7 +539,7 @@ test("a malformed mount is rejected with the syntax it should have used", () => 
 
 test("a relative host path is resolved against the workspace, not left to docker", () => {
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox({ mounts: ["./shared:/shared:ro", "pi-plugin-gomod:/home/pi/go/pkg/mod"] }),
+    sandbox: normalizeSandbox({ mounts: ["./shared:/shared:ro", "pi-plugin-gomod:/home/pi/go/pkg/mod"], auth: false }),
     cwd: "/work/repo",
     identity: IDENTITY,
     homeDir: "/home/me",
@@ -586,13 +721,13 @@ test("images are collected from the profiles that name them", async () => {
 test("resource limits are optional and only reach docker when set", async () => {
   const { buildDockerRunArgs, describeSandbox, normalizeSandbox } = await import("../plugins/pi/scripts/lib/sandbox.mjs");
 
-  const plain = normalizeSandbox("docker", {});
+  const plain = normalizeSandbox({ mode: "docker", auth: false }, {});
   const unlimited = buildDockerRunArgs({ sandbox: plain, piArgs: [], cwd: "/repo", env: {} });
   for (const flag of ["--memory", "--cpus", "--pids-limit"]) {
     assert.ok(!unlimited.includes(flag), `${flag} must not appear when nothing asked for it`);
   }
 
-  const capped = normalizeSandbox({ mode: "docker", memory: "2g", cpus: 1.5, pidsLimit: 512 }, {});
+  const capped = normalizeSandbox({ mode: "docker", memory: "2g", cpus: 1.5, pidsLimit: 512, auth: false }, {});
   const args = buildDockerRunArgs({ sandbox: capped, piArgs: [], cwd: "/repo", env: {} });
   assert.deepEqual(args.slice(args.indexOf("--memory"), args.indexOf("--memory") + 6), [
     "--memory",
@@ -653,7 +788,7 @@ test("a profile inherits its cap and passes the label docker filters on", async 
   const derived = normalizeSandbox("go-mem", profiles);
   assert.equal(derived.maxConcurrent, 3);
 
-  const args = buildDockerRunArgs({ sandbox: derived, piArgs: [], cwd: "/repo", env: {} });
+  const args = buildDockerRunArgs({ sandbox: { ...derived, auth: false }, piArgs: [], cwd: "/repo", env: {} });
   assert.ok(args.includes("pi-plugin-cc-profile=go-mem"), "the label carries the profile the run actually used");
 });
 
@@ -672,7 +807,7 @@ test("a pool shares slots across profiles, a profile without one counts alone", 
   for (const name of ["go", "go-mem"]) {
     const sandbox = normalizeSandbox(name, profiles);
     assert.equal(sandbox.concurrencyGroup, "ollama-pro");
-    const args = buildDockerRunArgs({ sandbox, piArgs: [], cwd: "/repo", env: {} });
+    const args = buildDockerRunArgs({ sandbox: { ...sandbox, auth: false }, piArgs: [], cwd: "/repo", env: {} });
     assert.ok(args.includes("pi-plugin-cc-pool=ollama-pro"), `${name} joins the pool`);
     assert.ok(args.includes(`pi-plugin-cc-profile=${name}`), `${name} keeps its own profile label`);
   }
@@ -765,14 +900,14 @@ test("a zero slot limit is refused rather than read as unlimited", async () => {
 
 test("sessions are bucketed per workspace instead of landing in one shared pile", () => {
   const one = buildDockerRunArgs({
-    sandbox: normalizeSandbox(true),
+    sandbox: { ...normalizeSandbox(true), auth: false },
     cwd: "/home/me/github/alpha",
     identity: IDENTITY,
     homeDir: "/home/me",
     env: {}
   });
   const two = buildDockerRunArgs({
-    sandbox: normalizeSandbox(true),
+    sandbox: { ...normalizeSandbox(true), auth: false },
     cwd: "/home/me/github/beta",
     identity: IDENTITY,
     homeDir: "/home/me",
@@ -805,7 +940,7 @@ test("a mount marked :isolate is per run, and the rest of the caches stay shared
     }
   };
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox("dind", profiles),
+    sandbox: { ...normalizeSandbox("dind", profiles), auth: false },
     cwd: "/home/me/project",
     identity: IDENTITY,
     homeDir: "/home/me",
@@ -824,7 +959,7 @@ test(":isolate on something that cannot be per run is refused, not silently shar
   assert.throws(
     () =>
       buildDockerRunArgs({
-        sandbox: normalizeSandbox("dind", profiles),
+        sandbox: { ...normalizeSandbox("dind", profiles), auth: false },
         cwd: "/home/me/project",
         identity: IDENTITY,
         homeDir: "/home/me",
@@ -838,7 +973,7 @@ test(":isolate on something that cannot be per run is refused, not silently shar
 test("an untrusted workspace gets throwaway caches and its own agent volume", () => {
   const profiles = { go: { mounts: ["~/go/bin:/gobin:ro", "cache-vol:/home/pi/.cache", "shared-ro:/ro-vol:ro"] } };
   const args = buildDockerRunArgs({
-    sandbox: { ...normalizeSandbox("go", profiles), isolateCaches: true },
+    sandbox: { ...normalizeSandbox("go", profiles), isolateCaches: true, auth: false },
     cwd: "/tmp/cloned/untrusted",
     identity: IDENTITY,
     homeDir: "/home/me",
@@ -862,7 +997,7 @@ test("an untrusted workspace gets throwaway caches and its own agent volume", ()
 test("a trusted workspace keeps sharing the warm caches", () => {
   const profiles = { go: { mounts: ["cache-vol:/home/pi/.cache"] } };
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox("go", profiles),
+    sandbox: { ...normalizeSandbox("go", profiles), auth: false },
     cwd: "/home/me/github/alpha",
     identity: IDENTITY,
     homeDir: "/home/me",
@@ -963,7 +1098,7 @@ test("virtual environments in the workspace are mounted over themselves read-onl
     "src/package": false
   });
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox("docker"),
+    sandbox: normalizeSandbox({ mode: "docker", auth: false }),
     cwd: root,
     identity: IDENTITY,
     homeDir: "/nonexistent-home",
@@ -986,7 +1121,7 @@ test("a directory without pyvenv.cfg is left writable", () => {
 
 test("uv is pointed outside the workspace so `uv sync` never writes the host venv", () => {
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox("docker"),
+    sandbox: normalizeSandbox({ mode: "docker", auth: false }),
     cwd: "/work",
     identity: IDENTITY,
     homeDir: "/nonexistent-home",
@@ -996,7 +1131,7 @@ test("uv is pointed outside the workspace so `uv sync` never writes the host ven
 
   // A profile that names it wins: the default is a default, not a law.
   const custom = buildDockerRunArgs({
-    sandbox: normalizeSandbox({ env: ["UV_PROJECT_ENVIRONMENT=/tmp/env"] }),
+    sandbox: normalizeSandbox({ env: ["UV_PROJECT_ENVIRONMENT=/tmp/env"], auth: false }),
     cwd: "/work",
     identity: IDENTITY,
     homeDir: "/nonexistent-home",
@@ -1011,7 +1146,7 @@ test("a venv the caller mounts on purpose is not masked twice", () => {
   const root = workspaceWithVenvs({ ".venv": true });
   const workdir = `/workspace/${path.basename(root)}`;
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox({ mounts: [`${path.join(root, ".venv")}:${workdir}/.venv`] }),
+    sandbox: normalizeSandbox({ mounts: [`${path.join(root, ".venv")}:${workdir}/.venv`], auth: false }),
     cwd: root,
     identity: IDENTITY,
     homeDir: "/nonexistent-home",
@@ -1024,7 +1159,7 @@ test("a venv the caller mounts on purpose is not masked twice", () => {
 test("protectVenvs false leaves the workspace exactly as it is on the host", () => {
   const root = workspaceWithVenvs({ ".venv": true });
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox({ protectVenvs: false }),
+    sandbox: normalizeSandbox({ protectVenvs: false, auth: false }),
     cwd: root,
     identity: IDENTITY,
     homeDir: "/nonexistent-home",
@@ -1084,7 +1219,7 @@ test("every host path handed to docker exists, so none is recreated as root", ()
   // A bind source docker cannot find is created by the daemon — as root, under
   // /tmp — and from then on every run fails writing its own files.
   const args = buildDockerRunArgs({
-    sandbox: normalizeSandbox("docker"),
+    sandbox: normalizeSandbox({ mode: "docker", auth: false }),
     cwd: "/work",
     identity: IDENTITY,
     homeDir: "/nonexistent-home",

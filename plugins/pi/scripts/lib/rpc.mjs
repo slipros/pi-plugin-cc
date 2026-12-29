@@ -145,88 +145,198 @@ export async function runPiRpcTurn({
   // lives exactly as long as this run. Falls back to the previous behaviour for
   // providers whose endpoint cannot be resolved.
   const requestedModel = options.model || "";
-  const proxy = await openCredentialProxy(sandbox, onProgress, options.model ?? null, jobId);
-  if (proxy) {
-    sandbox = {
-      ...sandbox,
-      credentialProxy: { url: proxy.url, token: proxy.token, providerEntry: proxy.providerEntry }
-    };
-    // pi is told to use the masked names; the proxy maps them back. Reported
-    // usage still names the real model, which is what the journal records.
-    options = { ...options, provider: MASKED_PROVIDER, model: MASKED_MODEL };
-  }
-  // Same bargain for forge credentials: the container gets a run token and a
-  // loopback URL, and the token that can read the repositories stays here.
-  const gitProxy = await openGitProxy(sandbox, onProgress);
-  sandbox = withGitProxy(sandbox, gitProxy);
+  let baseSandbox = sandbox;
+  let proxy = null;
+  let gitProxy = null;
   let egressProxy = null;
-  try {
-    egressProxy = await openEgressProxy(sandbox, onProgress, {
-      credentialProxy: proxy,
-      gitProxy,
-      jobId
-    });
-  } catch (error) {
-    await proxy?.close();
-    await gitProxy?.close();
-    throw error;
-  }
-  sandbox = withEgressProxy(sandbox, egressProxy);
-  // Both proxies bind loopback, and the hop that carries the container's
-  // connections there needs a moment to notice them.
-  // Registered the moment both exist, because everything between here and the
-  // end of the run can throw: a queue that gives up waiting for a slot, a
-  // container that fails to spawn, a budget that stops the turn. Any of those
-  // used to leave the listener alive with a live forge token behind it.
-  const closeProxies = async () => {
-    // Read before close, reported to the run header: a push the agent tried is
-    // otherwise invisible — it fails inside the container and the host only sees
-    // a 403 count that goes nowhere. Same for a run token someone else probed.
-    const git = gitProxy?.stats?.();
-    if (git && (git.blocked || git.rejected)) {
-      const parts = [];
-      if (git.blocked) parts.push(`${git.blocked} push/dumb-http request(s) refused`);
-      if (git.rejected) parts.push(`${git.rejected} request(s) with a wrong run token`);
-      onProgress?.({ phase: "working", message: `Git proxy blocked ${parts.join(", ")}.` });
-      const trace = resolveTraceContext(jobId, env);
-      emitWorkflowSpan({
-        component: "git_proxy",
-        op: "summary",
-        status: "blocked",
-        traceId: trace.traceId,
-        parentSpanId: trace.parentSpanId,
-        env,
-        attrs: { job_id: jobId || "", blocked: git.blocked, rejected: git.rejected }
-      });
-    }
-    const egress = egressProxy?.stats?.();
-    if (egress && egress.blocked) {
-      const sample = egress.blockedHosts?.slice(0, 5).join(", ");
-      onProgress?.({
-        phase: "working",
-        message: `Egress proxy blocked ${egress.blocked} request(s)${sample ? `: ${sample}` : "."}`
-      });
-    }
-    await egressProxy?.close();
-    await proxy?.close();
-    await gitProxy?.close();
+  let activeChild = null;
+  let activeContainerName = null;
+  let activeSlot = null;
+  let openingEgressProxy = false;
+  let signalReceived = null;
+  const abortController = new AbortController();
+  const egressClosePromises = new Map();
+
+  const signalError = (sig) => {
+    const err = new Error(`Received ${sig}; terminating pi rpc run and cleaning up sandbox resources.`);
+    err.signal = sig;
+    return err;
   };
+
+  const closeEgressInstance = async (instance) => {
+    if (!instance) {
+      return;
+    }
+    const existing = egressClosePromises.get(instance);
+    if (existing) {
+      await existing;
+      return;
+    }
+    if (egressProxy === instance) {
+      egressProxy = null;
+    }
+    const closeOp = (async () => {
+      try {
+        const egress = instance.stats?.();
+        if (egress && egress.blocked) {
+          const sample = egress.blockedHosts?.slice(0, 5).join(", ");
+          onProgress?.({
+            phase: "working",
+            message: `Egress proxy blocked ${egress.blocked} request(s)${sample ? `: ${sample}` : "."}`
+          });
+        }
+      } catch {
+        // Never leak relay/network if progress reporting throws during teardown.
+      } finally {
+        await instance.close();
+      }
+    })();
+    egressClosePromises.set(instance, closeOp);
+    await closeOp;
+  };
+
+  let activeClosePromise = Promise.resolve();
+  let gitSummaryReported = false;
+  const closeProxies = () => {
+    const runClose = async () => {
+      if (!gitSummaryReported && gitProxy) {
+        gitSummaryReported = true;
+        try {
+          // Read before close, reported to the run header: a push the agent tried is
+          // otherwise invisible — it fails inside the container and the host only sees
+          // a 403 count that goes nowhere. Same for a run token someone else probed.
+          const git = gitProxy.stats?.();
+          if (git && (git.blocked || git.rejected)) {
+            const parts = [];
+            if (git.blocked) parts.push(`${git.blocked} push/dumb-http request(s) refused`);
+            if (git.rejected) parts.push(`${git.rejected} request(s) with a wrong run token`);
+            try {
+              onProgress?.({ phase: "working", message: `Git proxy blocked ${parts.join(", ")}.` });
+            } catch {
+              // Never skip closing proxy instances if progress reporting throws.
+            }
+            const trace = resolveTraceContext(jobId, env);
+            emitWorkflowSpan({
+              component: "git_proxy",
+              op: "summary",
+              status: "blocked",
+              traceId: trace.traceId,
+              parentSpanId: trace.parentSpanId,
+              env,
+              attrs: { job_id: jobId || "", blocked: git.blocked, rejected: git.rejected }
+            });
+          }
+        } catch {
+          // Never skip closing proxy instances if summary reporting throws.
+        }
+      }
+      const curEgress = egressProxy;
+      const curProxy = proxy;
+      const curGitProxy = gitProxy;
+      egressProxy = null;
+      proxy = null;
+      gitProxy = null;
+      const results = await Promise.allSettled([
+        closeEgressInstance(curEgress),
+        curProxy?.close(),
+        curGitProxy?.close()
+      ]);
+      const rejected = results.find((r) => r.status === "rejected");
+      if (rejected) {
+        throw rejected.reason;
+      }
+    };
+    activeClosePromise = activeClosePromise.then(runClose, runClose);
+    return activeClosePromise;
+  };
+
+  const onSignal = (sig) => {
+    if (signalReceived) {
+      return;
+    }
+    signalReceived = sig;
+    abortController.abort(signalError(sig));
+    if (activeChild) {
+      killTree(activeChild);
+    }
+    if (activeContainerName && isSandboxed(baseSandbox)) {
+      removeSandboxContainer(activeContainerName);
+    }
+    if (!openingEgressProxy && !egressProxy) {
+      activeSlot?.release?.();
+      activeSlot = null;
+    }
+    void closeProxies().catch(() => {});
+  };
+
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+
+  const runStartedAt = Date.now();
+  const runTrace = resolveTraceContext(jobId, env);
+  let runOutcome = null;
+  let runThrown = "";
+  let runDidThrow = false;
   let piArgs;
-  try {
-    await settleProxyPorts(proxy, gitProxy, egressProxy);
-    piArgs = buildPiArgs({ ...options, mode: "rpc" });
-  } catch (error) {
-    await closeProxies();
-    throw error;
-  }
-  // The body runs inside a closure so the proxies are closed on every exit
-  // from here on, not only the one that reaches the end: a slot wait that
-  // gives up, a container that fails to spawn and a rejected turn all used to
-  // leave a listener alive with a live forge token behind it.
+
+  // The body runs inside a closure so egress is opened strictly after a slot
+  // is acquired and closed on every exit (normal completion, partial failure
+  // after slot capture, or SIGTERM/SIGINT).
   const runTurn = async () => {
-    const slot = await awaitSandboxSlot(sandbox, { timeoutMs, onProgress });
-    const launch = resolveLaunch({ sandbox, binary: PI_BINARY, piArgs, cwd, jobId, env });
+    let slot = null;
+    let slotPollTimer = null;
+    let slotReleased = false;
+    let turnEgressProxy = null;
+    const releaseSlotOnce = () => {
+      if (slotPollTimer) {
+        clearInterval(slotPollTimer);
+        slotPollTimer = null;
+      }
+      if (slotReleased) {
+        return;
+      }
+      slotReleased = true;
+      slot?.release?.();
+      if (activeSlot === slot) {
+        activeSlot = null;
+      }
+    };
     try {
+      slot = await awaitSandboxSlot(baseSandbox, {
+        timeoutMs,
+        onProgress,
+        signal: abortController.signal
+      });
+      activeSlot = slot;
+      if (signalReceived) {
+        throw signalError(signalReceived);
+      }
+
+      openingEgressProxy = true;
+      try {
+        turnEgressProxy = await openEgressProxy(baseSandbox, onProgress, {
+          credentialProxy: proxy,
+          gitProxy,
+          jobId,
+          signal: abortController.signal
+        });
+        egressProxy = turnEgressProxy;
+      } finally {
+        openingEgressProxy = false;
+      }
+      if (signalReceived) {
+        throw signalError(signalReceived);
+      }
+      const turnSandbox = withEgressProxy(baseSandbox, turnEgressProxy);
+      if (turnEgressProxy) {
+        await settleProxyPorts(turnEgressProxy, { signal: abortController.signal });
+      }
+      if (signalReceived) {
+        throw signalError(signalReceived);
+      }
+      const launch = resolveLaunch({ sandbox: turnSandbox, binary: PI_BINARY, piArgs, cwd, jobId, env });
+      activeContainerName = launch.containerName;
+      try {
     const state = createTurnState();
     const report = (event) => {
       if (event && onProgress) {
@@ -243,25 +353,43 @@ export async function runPiRpcTurn({
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32"
     });
-    onSpawn?.({ pid: child.pid ?? null, containerName: launch.containerName });
+    activeChild = child;
+    try {
+      onSpawn?.({
+        pid: child.pid ?? null,
+        containerName: launch.containerName,
+        egressNetwork: turnEgressProxy?.network ?? null,
+        egressRelay: turnEgressProxy?.relayContainer ?? null
+      });
+    } catch (spawnHookError) {
+      killTree(child);
+      if (launch.containerName && isSandboxed(baseSandbox)) {
+        removeSandboxContainer(launch.containerName);
+      }
+      throw spawnHookError;
+    }
     // `spawn` returns before the docker client has even exec'd, so releasing here
     // would restore the very race the reservation exists for. The reservation
     // expires on its own; releasing it early is only an optimisation, and it can
     // wait until the container is actually visible.
     const releaseSlotWhenVisible = () => {
       if (!launch.containerName) {
-        slot.release?.();
+        releaseSlotOnce();
         return;
       }
       const deadline = Date.now() + 15_000;
-      const poll = setInterval(() => {
+      slotPollTimer = setInterval(() => {
+        if (slotReleased) {
+          clearInterval(slotPollTimer);
+          slotPollTimer = null;
+          return;
+        }
         const visible = runCommand("docker", ["ps", "--filter", `name=${launch.containerName}`, "--format", "{{.Names}}"]);
         if (Date.now() >= deadline || String(visible.stdout ?? "").includes(launch.containerName)) {
-          clearInterval(poll);
-          slot.release?.();
+          releaseSlotOnce();
         }
       }, 500);
-      poll.unref?.();
+      slotPollTimer.unref?.();
     };
     releaseSlotWhenVisible();
 
@@ -768,6 +896,10 @@ export async function runPiRpcTurn({
       errors.push(stderr.trim());
     }
 
+    if (signalReceived) {
+      throw signalError(signalReceived);
+    }
+
     return {
       text,
       sessionId: state.sessionId,
@@ -775,7 +907,7 @@ export async function runPiRpcTurn({
       stopReason: state.stopReason,
       // The agent was told a masked name, so its reported model is that mask.
       // Statistics are about what actually answered, and only the host knows it.
-      model: proxy?.realModel ? `${proxyProviderOf(sandbox)}/${proxy.realModel}` : state.model,
+      model: proxy?.realModel ? `${proxyProviderOf(baseSandbox)}/${proxy.realModel}` : state.model,
       turns: state.turns,
       toolCalls: state.toolCalls,
       toolErrors: state.toolErrors,
@@ -813,17 +945,50 @@ export async function runPiRpcTurn({
       containerName: launch.containerName,
       command: `${launch.command} ${redactArgs(launch.args)}`
     };
+      } finally {
+        activeChild = null;
+        activeContainerName = null;
+        flushHookTraceBridge(launch.hookTraceBridge, { jobId, cwd, env });
+      }
     } finally {
-      flushHookTraceBridge(launch.hookTraceBridge, { jobId, cwd, env });
+      try {
+        await closeEgressInstance(turnEgressProxy);
+      } finally {
+        releaseSlotOnce();
+      }
     }
   };
 
-  const runStartedAt = Date.now();
-  const runTrace = resolveTraceContext(jobId, env);
-  let runOutcome = null;
-  let runThrown = "";
-  let runDidThrow = false;
   try {
+    if (signalReceived) {
+      throw signalError(signalReceived);
+    }
+    proxy = await openCredentialProxy(baseSandbox, onProgress, options.model ?? null, jobId);
+    if (proxy) {
+      baseSandbox = {
+        ...baseSandbox,
+        credentialProxy: { url: proxy.url, token: proxy.token, providerEntry: proxy.providerEntry }
+      };
+      // pi is told to use the masked names; the proxy maps them back. Reported
+      // usage still names the real model, which is what the journal records.
+      options = { ...options, provider: MASKED_PROVIDER, model: MASKED_MODEL };
+    }
+    if (signalReceived) {
+      throw signalError(signalReceived);
+    }
+    // Same bargain for forge credentials: the container gets a run token and a
+    // loopback URL, and the token that can read the repositories stays here.
+    gitProxy = await openGitProxy(baseSandbox, onProgress);
+    baseSandbox = withGitProxy(baseSandbox, gitProxy);
+    if (signalReceived) {
+      throw signalError(signalReceived);
+    }
+    await settleProxyPorts(proxy, gitProxy, { signal: abortController.signal });
+    if (signalReceived) {
+      throw signalError(signalReceived);
+    }
+    piArgs = buildPiArgs({ ...options, mode: "rpc" });
+
     runOutcome = await runTurn();
     return runOutcome;
   } catch (error) {
@@ -834,7 +999,7 @@ export async function runPiRpcTurn({
     const errList = runDidThrow ? [runThrown] : (runOutcome?.errors ?? []);
     const firstErr = errList[0] || "";
     const failed = runDidThrow || (runOutcome?.exitStatus ?? 1) !== 0;
-    const realModel = runOutcome?.model || (proxy?.realModel ? `${proxyProviderOf(sandbox)}/${proxy.realModel}` : requestedModel);
+    const realModel = runOutcome?.model || (proxy?.realModel ? `${proxyProviderOf(baseSandbox)}/${proxy.realModel}` : requestedModel);
     emitWorkflowSpan({
       component: "pi_run",
       op: "run",
@@ -855,16 +1020,18 @@ export async function runPiRpcTurn({
       }
     });
     await closeProxies();
+    process.removeListener("SIGTERM", onSignal);
+    process.removeListener("SIGINT", onSignal);
   }
 }
 
 function killTree(child) {
-  if (!child.pid) {
+  if (!child?.pid) {
     return;
   }
   try {
     process.kill(-child.pid, "SIGKILL");
   } catch {
-    child.kill("SIGKILL");
+    child.kill?.("SIGKILL");
   }
 }

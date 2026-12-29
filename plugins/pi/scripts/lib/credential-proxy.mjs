@@ -139,6 +139,69 @@ function isJsonMediaType(type) {
   return type === "application/json" || type.endsWith("+json");
 }
 
+/** Model endpoints whose POST bodies must be JSON objects carrying a model string. */
+const MODEL_ROUTE_SUFFIXES = ["/chat/completions", "/messages", "/responses"];
+
+function hasInvalidPercentEscape(value) {
+  return /%(?![0-9A-Fa-f]{2})/.test(value);
+}
+
+/**
+ * Canonicalize a request pathname for model-route detection.
+ *
+ * Returns null on malformed percent-encoding, double-encoded escapes that do
+ * not settle, backslashes, NUL bytes, or dot-navigation segments.
+ */
+function canonicalizePath(pathname) {
+  let current = String(pathname ?? "");
+  if (hasInvalidPercentEscape(current)) {
+    return null;
+  }
+  let settled = false;
+  for (let round = 0; round < 8; round += 1) {
+    let decoded;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return null;
+    }
+    if (decoded === current) {
+      settled = true;
+      break;
+    }
+    if (hasInvalidPercentEscape(decoded)) {
+      return null;
+    }
+    current = decoded;
+  }
+  if (!settled || current.includes("\\") || current.includes("\0")) {
+    return null;
+  }
+  const collapsed = current.replace(/\/{2,}/g, "/");
+  const segments = [];
+  for (const rawSegment of collapsed.split("/")) {
+    if (!rawSegment) {
+      continue;
+    }
+    // Strip servlet/proxy matrix parameters (`;v=1`) and trailing whitespace
+    // (`%20`) so obfuscated model routes cannot bypass validation.
+    const cleaned = rawSegment.split(";", 1)[0].trim();
+    if (!cleaned) {
+      continue;
+    }
+    if (cleaned === "." || cleaned === "..") {
+      return null;
+    }
+    segments.push(cleaned);
+  }
+  return segments.length ? `/${segments.join("/")}` : "/";
+}
+
+function isModelRoute(canonicalPath) {
+  const lowered = canonicalPath.toLowerCase();
+  return MODEL_ROUTE_SUFFIXES.some((suffix) => lowered === suffix || lowered.endsWith(suffix));
+}
+
 /** Anything but an unencoded body: the proxy cannot read what it cannot decode. */
 function isEncodedBody(request) {
   const encoding = String(request.headers["content-encoding"] ?? "").toLowerCase().trim();
@@ -685,6 +748,16 @@ export async function startCredentialProxy({
       request.resume();
       return;
     }
+    const rawWithoutHash = String(request.url ?? "").split("#", 1)[0];
+    const rawPathname = rawWithoutHash.split("?", 1)[0];
+    const canonicalIncoming = canonicalizePath(rawPathname);
+    const canonicalTarget = canonicalizePath(target.pathname);
+    if (!canonicalIncoming || !canonicalTarget) {
+      refuse(response, 400, "Invalid request path.");
+      request.resume();
+      return;
+    }
+    const modelPost = request.method === "POST" && (isModelRoute(canonicalTarget) || isModelRoute(canonicalIncoming));
     const headers = { ...request.headers };
     // Host must match the upstream, and hop-by-hop headers are ours to set.
     // transfer-encoding especially: leaving it while adding content-length
@@ -845,28 +918,29 @@ export async function startCredentialProxy({
       }
     };
 
-    if (!realModel) {
-      // No name to rewrite the body to, so nothing is read and nothing is
-      // masked — announced once at startup, where somebody can act on it.
+    if (!realModel && !modelPost) {
+      // Non-model routes with no model mask pass straight through.
       forward(null);
       return;
     }
 
     // The model name lives in the request body, so the body has to be read
-    // before it can be corrected. Bodies this proxy has no business reading —
-    // uploads and other non-JSON shapes — still pass through untouched: the
-    // proxy is not the place to decide what a provider accepts.
+    // before it can be validated or rewritten. Bodies this proxy has no business
+    // reading on non-model routes — uploads and other non-JSON shapes — still
+    // pass through untouched.
     const mediaType = mediaTypeOf(request);
     const opaque = isOpaqueMediaType(mediaType);
-    // A body the proxy cannot read is a body it cannot mask, and forwarding it
-    // anyway is the whole mask undone: measured, the same JSON sent with
-    // `content-encoding: gzip` reached the provider exactly as written — its
-    // `model` never rewritten, the declared ceiling never applied. An agent
-    // holding the run token could therefore pick its own model and take the
-    // ceiling off, and the bill would arrive on the host. Refused here rather
-    // than relayed blind, and refused before it is buffered.
-    if (isEncodedBody(request) && !opaque) {
+    // A body the proxy cannot read is a body it cannot validate or mask, and
+    // forwarding it anyway is the whole mask undone: measured, the same JSON
+    // sent with `content-encoding: gzip` reached the provider exactly as
+    // written — its `model` never rewritten, the declared ceiling never applied.
+    if (isEncodedBody(request) && (modelPost || !opaque)) {
       refuse(response, 400, "Encoded request bodies are not accepted.");
+      request.resume();
+      return;
+    }
+    if (modelPost && mediaType !== "application/json") {
+      refuse(response, 400, "Model requests must use Content-Type: application/json.");
       request.resume();
       return;
     }
@@ -875,9 +949,9 @@ export async function startCredentialProxy({
     let refused = false;
     request.on("data", (chunk) => {
       size += chunk.length;
-      // The body is held whole only to rename a model. Without a ceiling the
-      // agent — which legitimately holds the token — could exhaust the host
-      // process with one large POST.
+      // The body is held whole only to validate/rename a model. Without a
+      // ceiling the agent — which legitimately holds the token — could exhaust
+      // the host process with one large POST.
       if (size > MAX_REQUEST_BODY_BYTES && !refused) {
         refused = true;
         refuse(response, 413, "Request body too large for the proxy.");
@@ -892,9 +966,39 @@ export async function startCredentialProxy({
         return;
       }
       const raw = Buffer.concat(chunks);
+      if (modelPost) {
+        if (!raw.length) {
+          refuse(response, 400, "Model request body must be a non-empty JSON object.");
+          return;
+        }
+        let payload;
+        try {
+          payload = JSON.parse(raw.toString("utf8"));
+        } catch {
+          refuse(response, 400, "Request body could not be read as JSON.");
+          return;
+        }
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+          refuse(response, 400, "Model request body must be a JSON object.");
+          return;
+        }
+        if (typeof payload.model !== "string" || payload.model.trim().length === 0) {
+          refuse(response, 400, "Model request body must include a non-empty string model.");
+          return;
+        }
+        if (realModel) {
+          payload.model = realModel;
+          restorePromptCacheKey(payload, upstream, token);
+          applySamplingParams(payload, samplingParams);
+          forward(Buffer.from(JSON.stringify(payload), "utf8"), payload.stream === true);
+          return;
+        }
+        forward(raw, payload.stream === true);
+        return;
+      }
       try {
         const payload = raw.length ? JSON.parse(raw.toString("utf8")) : null;
-        if (payload && typeof payload === "object" && "model" in payload) {
+        if (payload && typeof payload === "object" && !Array.isArray(payload) && "model" in payload) {
           payload.model = realModel;
           restorePromptCacheKey(payload, upstream, token);
           applySamplingParams(payload, samplingParams);

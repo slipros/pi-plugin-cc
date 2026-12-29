@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,7 +20,16 @@ import {
   resolveResultJob,
   runTrackedJob
 } from "../plugins/pi/scripts/lib/jobs.mjs";
-import { listJobs, resolveJobFile, upsertJob, writeJobFile } from "../plugins/pi/scripts/lib/state.mjs";
+import {
+  StateLockTimeoutError,
+  listJobs,
+  readJobFile,
+  resolveJobFile,
+  resolveStateFile,
+  updateJobRecord,
+  upsertJob,
+  writeJobFile
+} from "../plugins/pi/scripts/lib/state.mjs";
 
 // `async`, and awaiting the body, on purpose. Synchronous, it returned the
 // caller's promise and ran `finally` at the body's first `await`: the fixture
@@ -210,7 +220,12 @@ test("usage is recorded while the job runs, one write per assistant turn", async
     const jobId = "delegate-usage-1";
     writeJobFile(workspaceRoot, jobId, { id: jobId, status: "running" });
     const logFile = pathMod.join(workspaceRoot, "job.log");
-    const report = createProgressReporter({ workspaceRoot, jobId, logFile });
+    const report = createProgressReporter({
+      workspaceRoot,
+      jobId,
+      logFile,
+      lockOptions: { timeoutMs: 80, pollMs: 10 }
+    });
 
     const read = () => JSON.parse(fsMod.readFileSync(resolveJobFile(workspaceRoot, jobId), "utf8"));
 
@@ -447,6 +462,182 @@ test("прогон в форме движка rpc с настоящим нулё
       assert.equal(row.loop_nudges, 0);
     } finally {
       handle.close();
+    }
+  });
+});
+
+test("createProgressReporter skips tick on StateLockTimeoutError without crashing or lockless overwrite, and never rolls back completed", async () => {
+  await withWorkspace(async (workspaceRoot) => {
+    const jobId = "pi-progress-lock";
+    updateJobRecord(workspaceRoot, jobId, { id: jobId, status: "running", phase: "starting" }, { createJobFile: true });
+    const logFile = createJobLogFile(workspaceRoot, jobId, "locked task");
+    const stateFile = resolveStateFile(workspaceRoot);
+    const lockPath = `${stateFile}.lock`;
+    const beforeState = fs.readFileSync(stateFile, "utf8");
+    const report = createProgressReporter({
+      workspaceRoot,
+      jobId,
+      logFile,
+      lockOptions: { timeoutMs: 80, pollMs: 10 }
+    });
+
+    // Hold a live lock long enough to force StateLockTimeoutError.
+    fs.mkdirSync(lockPath);
+    fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({ pid: process.pid, nonce: "live-hold" }));
+    try {
+      assert.doesNotThrow(() => report({ phase: "working", message: "blocked tick" }));
+      assert.equal(fs.readFileSync(stateFile, "utf8"), beforeState, "must not overwrite state.json without lock");
+      assert.match(fs.readFileSync(logFile, "utf8"), /skipped progress update/i);
+    } finally {
+      fs.unlinkSync(path.join(lockPath, "owner.json"));
+      fs.rmdirSync(lockPath);
+    }
+
+    // Once released, the same phase retries and persists cleanly.
+    report({ phase: "working", message: "retried tick" });
+    assert.equal(listJobs(workspaceRoot).find((j) => j.id === jobId).phase, "working");
+    assert.equal(readJobFile(resolveJobFile(workspaceRoot, jobId)).phase, "working");
+
+    // Late progress after completion must NOT roll back completed status or phase.
+    const completedAt = "2026-12-29T00:10:00.000Z";
+    updateJobRecord(workspaceRoot, jobId, { id: jobId, status: "completed", phase: "done", pid: null, completedAt });
+    report({ phase: "finishing", message: "late progress" });
+    const stateJob = listJobs(workspaceRoot).find((j) => j.id === jobId);
+    const fileJob = readJobFile(resolveJobFile(workspaceRoot, jobId));
+    assert.equal(stateJob.status, "completed");
+    assert.equal(stateJob.phase, "done");
+    assert.equal(stateJob.completedAt, completedAt);
+    assert.equal(fileJob.status, "completed");
+    assert.equal(fileJob.phase, "done");
+    assert.equal(fileJob.completedAt, completedAt);
+  });
+});
+
+test("createProgressReporter and runTrackedJob fail closed on corrupt state.json and lock timeout", async () => {
+  await withWorkspace(async (workspaceRoot) => {
+    const jobId = "pi-fail-closed";
+    const jobFile = writeJobFile(workspaceRoot, jobId, { id: jobId, status: "running" });
+    const logFile = createJobLogFile(workspaceRoot, jobId, "fail closed");
+    const stateFile = resolveStateFile(workspaceRoot);
+    fs.writeFileSync(stateFile, "{corrupt", "utf8");
+    const beforeJobBytes = fs.readFileSync(jobFile, "utf8");
+
+    const report = createProgressReporter({
+      workspaceRoot,
+      jobId,
+      logFile,
+      lockOptions: { timeoutMs: 80, pollMs: 10 }
+    });
+    assert.throws(() => report({ phase: "working", message: "should fail" }), /corrupted|unreadable/i);
+    assert.equal(fs.readFileSync(stateFile, "utf8"), "{corrupt");
+    assert.equal(fs.readFileSync(jobFile, "utf8"), beforeJobBytes);
+
+    // runTrackedJob on corrupt state.json must reject before running `runner` and leave all files byte-identical.
+    const beforeLogBytes = fs.readFileSync(logFile, "utf8");
+    let runnerCalled = false;
+    await assert.rejects(
+      runTrackedJob({ id: jobId, kind: "delegate", workspaceRoot, logFile }, async () => {
+        runnerCalled = true;
+        return { exitStatus: 0, rendered: "should not run", errors: [] };
+      }),
+      /corrupted|unreadable/i
+    );
+    assert.equal(runnerCalled, false);
+    assert.equal(fs.readFileSync(stateFile, "utf8"), "{corrupt");
+    assert.equal(fs.readFileSync(jobFile, "utf8"), beforeJobBytes);
+    assert.equal(fs.readFileSync(logFile, "utf8"), beforeLogBytes);
+
+    // Valid state.json + live lock -> runTrackedJob final write must NOT swallow StateLockTimeoutError
+    // and must leave state.json and jobFile byte-for-byte identical with status="running".
+    fs.writeFileSync(stateFile, JSON.stringify({ version: 1, jobs: [] }), "utf8");
+    const lockPath = `${stateFile}.lock`;
+    const lockJobId = "pi-final-lock";
+    const lockJobFile = resolveJobFile(workspaceRoot, lockJobId);
+    let stateSnapshot = null;
+    let jobSnapshot = null;
+    try {
+      await assert.rejects(
+        runTrackedJob(
+          { id: lockJobId, kind: "delegate", workspaceRoot, logFile: null },
+          async () => {
+            stateSnapshot = fs.readFileSync(stateFile, "utf8");
+            jobSnapshot = fs.readFileSync(lockJobFile, "utf8");
+            fs.mkdirSync(lockPath);
+            fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({ pid: process.pid, nonce: "live-final" }));
+            return { exitStatus: 0, rendered: "done", errors: [] };
+          },
+          { lockOptions: { timeoutMs: 80, pollMs: 10 } }
+        ),
+        (err) => err instanceof StateLockTimeoutError
+      );
+      assert.equal(fs.readFileSync(stateFile, "utf8"), stateSnapshot);
+      assert.equal(fs.readFileSync(lockJobFile, "utf8"), jobSnapshot);
+      assert.equal(JSON.parse(stateSnapshot).jobs.find((j) => j.id === lockJobId).status, "running");
+      assert.equal(JSON.parse(jobSnapshot).status, "running");
+    } finally {
+      fs.rmSync(lockPath, { recursive: true, force: true });
+    }
+
+    // Compact state.json check on normal runTrackedJob.
+    await runTrackedJob({ id: "pi-compact", kind: "delegate", workspaceRoot, logFile: null }, async () => ({
+      exitStatus: 0,
+      rendered: "huge rendered report",
+      errors: []
+    }));
+    const compact = listJobs(workspaceRoot).find((j) => j.id === "pi-compact");
+    assert.equal("rendered" in compact, false);
+    assert.equal(readJobFile(resolveJobFile(workspaceRoot, "pi-compact")).rendered, "huge rendered report");
+  });
+});
+
+test("runTrackedJob does not overwrite completed run as failed when final updateJobRecord hits transient lock timeout", async () => {
+  await withWorkspace(async (workspaceRoot) => {
+    const stateFile = resolveStateFile(workspaceRoot);
+    const jobId = "pi-transient-final-lock";
+    const lockPath = `${stateFile}.lock`;
+    const holderScript = `
+      import fs from "node:fs";
+      import path from "node:path";
+      const [lockPath, holdMs] = [process.argv[1], Number(process.argv[2])];
+      fs.mkdirSync(lockPath, { recursive: true });
+      fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({ pid: process.pid, nonce: "transient-holder" }));
+      process.stdout.write("LOCKED\\n");
+      setTimeout(() => {
+        fs.rmSync(lockPath, { recursive: true, force: true });
+        process.exit(0);
+      }, holdMs);
+    `;
+    let child = null;
+    try {
+      await assert.rejects(
+        runTrackedJob(
+          { id: jobId, kind: "delegate", workspaceRoot, logFile: null },
+          async () => {
+            child = spawn(process.execPath, ["--input-type=module", "-e", holderScript, lockPath, "150"], {
+              stdio: ["ignore", "pipe", "pipe"]
+            });
+            await new Promise((resolve, reject) => {
+              let err = "";
+              child.stderr.on("data", (c) => (err += String(c)));
+              child.stdout.on("data", (c) => {
+                if (String(c).includes("LOCKED")) resolve();
+              });
+              child.on("close", (code) => reject(new Error(`holder exited early (${code}): ${err}`)));
+            });
+            return { exitStatus: 0, rendered: "completed answer", summary: "done", errors: [] };
+          },
+          { lockOptions: { timeoutMs: 80, pollMs: 10 } }
+        ),
+        (err) => err instanceof StateLockTimeoutError
+      );
+      if (child && child.exitCode === null && child.signalCode === null) {
+        await new Promise((resolve) => child.once("close", resolve));
+      }
+      assert.equal(listJobs(workspaceRoot).find((j) => j.id === jobId).status, "running");
+      assert.equal(readJobFile(resolveJobFile(workspaceRoot, jobId)).status, "running");
+    } finally {
+      child?.kill();
+      fs.rmSync(lockPath, { recursive: true, force: true });
     }
   });
 });

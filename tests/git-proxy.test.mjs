@@ -148,7 +148,7 @@ test("dumb-HTTP fetch and unknown paths do not reach the upstream", async () => 
     assert.equal(dumb.status, 403);
 
     const bare = await call(base, "/forge.test/repo.git/info/refs", { token: proxy.token });
-    assert.equal(bare.status, 403);
+    assert.equal(bare.status, 400);
     assert.equal(upstream.seen.length, 0);
   });
 });
@@ -458,6 +458,119 @@ test("percent-encoded traversal is refused, not forwarded", async () => {
       request.end();
     });
     assert.equal(raw, 400);
+    assert.equal(upstream.seen.length, 0);
+  });
+});
+
+function rawGitRequest(base, reqPath, token, method = "GET") {
+  return new Promise((resolve, reject) => {
+    const url = new URL(base);
+    const request = http.request(
+      {
+        host: url.hostname,
+        port: url.port,
+        method,
+        path: reqPath,
+        headers: { authorization: authHeader(token) }
+      },
+      (response) => {
+        const chunks = [];
+        response.on("data", (chunk) => chunks.push(chunk));
+        response.on("end", () => resolve({
+          status: response.statusCode,
+          body: Buffer.concat(chunks).toString("utf8")
+        }));
+      }
+    );
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+test("strict percent-encoding, cyclic decoding, and raw service query reject bypasses (GITPROXY-01..05)", async () => {
+  await withProxy({}, async ({ base, proxy, upstream }) => {
+    const badRequests = [
+      ["GET pct2f admin", "GET", "/forge.test/org%2fadmin/repo.git/info/refs?service=git-upload-pack"],
+      ["GITPROXY-01 pct2f dotdot", "GET", "/forge.test/org%2f..%2fadmin/repo.git/info/refs?service=git-upload-pack"],
+      ["uppercase pct2F", "GET", "/forge.test/org%2Fadmin/repo.git/info/refs?service=git-upload-pack"],
+      ["nested pct2e2e", "GET", "/forge.test/org/%2e%2e/admin/repo.git/info/refs?service=git-upload-pack"],
+      ["uppercase pct2E2E", "GET", "/forge.test/org/%2E%2E/admin/repo.git/info/refs?service=git-upload-pack"],
+      ["GITPROXY-02 double encode", "GET", "/forge.test/org%252f..%252fadmin/repo.git/info/refs?service=git-upload-pack"],
+      ["double encode without dotdot", "GET", "/forge.test/org%252fadmin/repo.git/info/refs?service=git-upload-pack"],
+      ["triple encode POST", "POST", "/forge.test/org%25252fadmin/repo.git/git-upload-pack"],
+      ["pct2f POST", "POST", "/forge.test/org%2fadmin/repo.git/git-upload-pack"],
+      ["pct2f dotdot POST", "POST", "/forge.test/org%2f..%2fadmin/repo.git/git-upload-pack"],
+      ["double encode dotdot POST", "POST", "/forge.test/org%252f..%252fadmin/repo.git/git-upload-pack"],
+      ["pct2e2e POST", "POST", "/forge.test/%2e%2e/repo.git/git-upload-pack"],
+      ["backslash segment", "GET", "/forge.test/org%5cadmin/repo.git/info/refs?service=git-upload-pack"],
+      ["dot segment", "GET", "/forge.test/%2e/repo.git/info/refs?service=git-upload-pack"],
+      ["GITPROXY-03 dup service diff", "GET", "/forge.test/org/repo.git/info/refs?service=git-upload-pack&service=git-receive-pack"],
+      ["dup service same", "GET", "/forge.test/org/repo.git/info/refs?service=git-upload-pack&service=git-upload-pack"],
+      ["dup service second empty", "GET", "/forge.test/org/repo.git/info/refs?service=git-upload-pack&service="],
+      ["isolated bad percent %ZZ", "GET", "/forge.test/org%ZZ/repo.git/info/refs?service=git-upload-pack"],
+      ["GITPROXY-04 bad percent and encoded key", "GET", "/forge.test/org%ZZ/repo.git/info/refs?service=git-upload-pack&%73ervice=git-receive-pack"],
+      ["truncated percent %2", "GET", "/forge.test/org%2/repo.git/info/refs?service=git-upload-pack"],
+      ["trailing bare %", "GET", "/forge.test/org/repo.git%"],
+      ["encoded service alias", "GET", "/forge.test/org/repo.git/info/refs?service=git-upload-pack&%73ervice=git-receive-pack"],
+      ["only encoded service key", "GET", "/forge.test/org/repo.git/info/refs?%73ervice=git-upload-pack"],
+      ["encoded service after other param", "GET", "/forge.test/org/repo.git/info/refs?foo=1&%73ervice=git-upload-pack"],
+      ["double-encoded service key", "GET", "/forge.test/org/repo.git/info/refs?%2573ervice=git-upload-pack"],
+      ["uppercase SERVICE key", "GET", "/forge.test/org/repo.git/info/refs?SERVICE=git-upload-pack"],
+      ["GITPROXY-05 empty service", "GET", "/forge.test/org/repo.git/info/refs?service="],
+      ["whitespace service", "GET", "/forge.test/org/repo.git/info/refs?service=%20%20"],
+      ["plus prefix service alias", "GET", "/forge.test/org/repo.git/info/refs?+service=git-receive-pack&service=git-upload-pack"],
+      ["plus suffix service alias", "GET", "/forge.test/org/repo.git/info/refs?service=git-upload-pack&service+=git-receive-pack"],
+      ["encoded plus service alias", "GET", "/forge.test/org/repo.git/info/refs?service=git-upload-pack&%2bservice=git-receive-pack"],
+      ["semicolon query separator", "GET", "/forge.test/org/repo.git/info/refs?foo=1;service=git-receive-pack&service=git-upload-pack"],
+      ["invalid utf8 in foreign query value", "GET", "/forge.test/org/repo.git/info/refs?service=git-upload-pack&x=%c0%af"],
+      ["missing service", "GET", "/forge.test/org/repo.git/info/refs"]
+    ];
+
+    for (const [label, method, reqPath] of badRequests) {
+      const res = await rawGitRequest(base, reqPath, proxy.token, method);
+      assert.equal(res.status, 400, `${label} must return 400`);
+      assert.ok(!res.body.includes(REAL_TOKEN), `${label} must not leak host token`);
+    }
+
+    // Push remains blocked with 403 when allowPush is false.
+    const receiveRef = await rawGitRequest(
+      base,
+      "/forge.test/org/repo.git/info/refs?service=git-receive-pack",
+      proxy.token,
+      "GET"
+    );
+    assert.equal(receiveRef.status, 403);
+    assert.ok(!receiveRef.body.includes(REAL_TOKEN));
+    assert.equal(upstream.seen.length, 0, "no invalid or blocked request may reach upstream");
+
+    // Valid fetch still succeeds.
+    const valid = await rawGitRequest(
+      base,
+      "/forge.test/org/repo.git/info/refs?service=git-upload-pack",
+      proxy.token,
+      "GET"
+    );
+    assert.equal(valid.status, 200);
+    assert.equal(upstream.seen.length, 1);
+  });
+
+  // Even when allowPush is true, duplicate service and %2f traversal must still be rejected with 400.
+  await withProxy({ spec: { allowPush: true } }, async ({ base, proxy, upstream }) => {
+    const dupPushRef = await rawGitRequest(
+      base,
+      "/forge.test/org/repo.git/info/refs?service=git-receive-pack&service=git-receive-pack",
+      proxy.token,
+      "GET"
+    );
+    assert.equal(dupPushRef.status, 400);
+
+    const traversalPush = await rawGitRequest(
+      base,
+      "/forge.test/org%2fadmin/repo.git/git-receive-pack",
+      proxy.token,
+      "POST"
+    );
+    assert.equal(traversalPush.status, 400);
     assert.equal(upstream.seen.length, 0);
   });
 });

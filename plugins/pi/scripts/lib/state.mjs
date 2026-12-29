@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,8 +12,20 @@ const JOBS_DIR_NAME = "jobs";
 const FLEET_EVENTS_FILE_NAME = "fleet-events.jsonl";
 const MAX_JOBS = 50;
 /** Bounds on the state lock: long enough for a slow disk, short enough to not stall a run. */
-const LOCK_TIMEOUT_MS = 2000;
-const LOCK_POLL_MS = 15;
+const LOCK_TIMEOUT_MS = 5000;
+const LOCK_POLL_MS = 5;
+const LOCK_OWNER_FILE = "owner.json";
+const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
+
+export class StateLockTimeoutError extends Error {
+  constructor(message, { lockPath = null, timeoutMs = null } = {}) {
+    super(message);
+    this.name = "StateLockTimeoutError";
+    this.code = "STATE_LOCK_TIMEOUT";
+    this.lockPath = lockPath;
+    this.timeoutMs = timeoutMs;
+  }
+}
 
 export function nowIso() {
   return new Date().toISOString();
@@ -116,6 +128,33 @@ export function listJobsEverywhere() {
   return jobs;
 }
 
+export function listUnreadableStateBuckets() {
+  const root = stateRoot();
+  let buckets = [];
+  try {
+    buckets = fs.readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+  } catch {
+    return [];
+  }
+
+  const unreadable = [];
+  for (const bucket of buckets) {
+    const stateFile = path.join(root, bucket.name, STATE_FILE_NAME);
+    if (!fs.existsSync(stateFile)) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.jobs)) {
+        unreadable.push(bucket.name);
+      }
+    } catch {
+      unreadable.push(bucket.name);
+    }
+  }
+  return unreadable;
+}
+
 /**
  * Job state holds transcripts, prompts and full command lines, and it lives in
  * a world-readable temp directory. 0700 keeps it to its owner; on a shared
@@ -191,24 +230,37 @@ export function loadState(workspaceRoot) {
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    return { version: STATE_VERSION, jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [], readable: true };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.jobs)) {
+      return { ...defaultState(), readable: false };
+    }
+    return { version: STATE_VERSION, jobs: parsed.jobs, readable: true };
   } catch {
     return { ...defaultState(), readable: false };
   }
 }
 
-function removeIfExists(filePath) {
-  if (filePath && fs.existsSync(filePath)) {
-    try {
+function removeIfExists(filePath, fsImpl = fs) {
+  if (!filePath) {
+    return;
+  }
+  try {
+    if (fsImpl === fs || typeof fsImpl.unlinkSync === "function") {
+      fsImpl.unlinkSync(filePath);
+    } else {
       fs.unlinkSync(filePath);
-    } catch {
-      // Best effort cleanup; a stale artifact must never break a command.
     }
+  } catch {
+    // Best effort cleanup; a stale artifact must never break a command.
   }
 }
 
-export function saveState(workspaceRoot, state, { evict = true } = {}) {
-  const previous = loadState(workspaceRoot);
+export function saveState(workspaceRoot, state, { evict = true, previousState = null } = {}) {
+  const previous = previousState && previousState.readable ? previousState : loadState(workspaceRoot);
+  if (!previous.readable) {
+    throw new Error(
+      `Refusing to overwrite unreadable or corrupted state file: ${resolveStateFile(workspaceRoot)}`
+    );
+  }
   ensureStateDir(workspaceRoot);
 
   const jobs = [...(state.jobs ?? [])]
@@ -245,19 +297,37 @@ function inboxPathFor(workspaceRoot, jobId) {
 }
 
 /**
- * Write through a temporary file in the same directory, then rename.
+ * Write through a temporary file in the same directory, fsync, then rename.
  *
  * `writeFileSync` truncates first, so a reader that arrives mid-write sees a
- * broken file; rename is atomic, so it sees either the old content or the new.
+ * broken file; rename after fsync is atomic and durable, so a reader sees
+ * either the intact old content or the intact new content.
  */
-function writeFileAtomic(filePath, contents) {
+export function writeFileAtomic(filePath, contents, { fsImpl = fs } = {}) {
   sweepStaleTemporaries(filePath);
-  const temporary = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const nonce = randomBytes(6).toString("hex");
+  const temporary = `${filePath}.${process.pid}.${Date.now()}.${nonce}.tmp`;
+  let fd = null;
   try {
-    fs.writeFileSync(temporary, contents, "utf8");
-    fs.renameSync(temporary, filePath);
+    fd = fsImpl.openSync(temporary, "wx", 0o600);
+    const buffer = Buffer.from(contents, "utf8");
+    let offset = 0;
+    while (offset < buffer.length) {
+      offset += fsImpl.writeSync(fd, buffer, offset, buffer.length - offset);
+    }
+    fsImpl.fsyncSync(fd);
+    fsImpl.closeSync(fd);
+    fd = null;
+    fsImpl.renameSync(temporary, filePath);
   } catch (error) {
-    removeIfExists(temporary);
+    if (fd !== null) {
+      try {
+        fsImpl.closeSync(fd);
+      } catch {
+        // Ignore close errors while cleaning up the failed temp write.
+      }
+    }
+    removeIfExists(temporary, fsImpl);
     throw error;
   }
 }
@@ -267,68 +337,351 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+function isOwnerPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+function readLockOwner(lockPath, fsImpl = fs) {
+  try {
+    const ownerPath = path.join(lockPath, LOCK_OWNER_FILE);
+    const parsed = JSON.parse(fsImpl.readFileSync(ownerPath, "utf8"));
+    if (!parsed || typeof parsed !== "object") {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function removeEmptyDirIfMatchingIno(dirPath, expectedIno, fsImpl = fs) {
+  try {
+    const stat = fsImpl.statSync(dirPath);
+    if (expectedIno != null && stat.ino !== expectedIno) {
+      return false;
+    }
+    if (readLockOwner(dirPath, fsImpl) !== null) {
+      return false;
+    }
+    if (fsImpl.readdirSync(dirPath).length > 0) {
+      return false;
+    }
+    fsImpl.rmdirSync(dirPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeLockOwnerExclusive(lockPath, owner, expectedIno = null, fsImpl = fs) {
+  const ownerPath = path.join(lockPath, LOCK_OWNER_FILE);
+  const tmpPath = path.join(lockPath, `owner.${process.pid}.${owner.nonce}.tmp`);
+  try {
+    if (expectedIno != null && fsImpl.statSync(lockPath).ino !== expectedIno) {
+      return { ok: false, reason: "reclaimed" };
+    }
+    fsImpl.writeFileSync(tmpPath, `${JSON.stringify(owner)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    if (expectedIno != null && fsImpl.statSync(lockPath).ino !== expectedIno) {
+      return { ok: false, reason: "reclaimed" };
+    }
+    // linkSync fails with EEXIST rather than overwriting another holder's owner.json
+    // if lockPath was reclaimed and re-acquired while we stalled after mkdirSync.
+    fsImpl.linkSync(tmpPath, ownerPath);
+    if (expectedIno != null && fsImpl.statSync(lockPath).ino !== expectedIno) {
+      if (readLockOwner(lockPath, fsImpl)?.nonce === owner.nonce) {
+        removeIfExists(ownerPath);
+      }
+      return { ok: false, reason: "reclaimed" };
+    }
+    return { ok: true, reason: null };
+  } catch (error) {
+    if (error?.code === "EEXIST" || error?.code === "ENOENT") {
+      return { ok: false, reason: error.code };
+    }
+    throw error;
+  } finally {
+    removeIfExists(tmpPath);
+  }
+}
+
+function removeOwnedLockDir(lockPath, expectedNonce, fsImpl = fs) {
+  const current = readLockOwner(lockPath, fsImpl);
+  if (!current || current.nonce !== expectedNonce) {
+    return false;
+  }
+  let dirIno;
+  try {
+    dirIno = fsImpl.statSync(lockPath).ino;
+  } catch {
+    return false;
+  }
+  const stillOwned = () =>
+    fsImpl.statSync(lockPath).ino === dirIno &&
+    readLockOwner(lockPath, fsImpl)?.nonce === expectedNonce;
+  const unlinkEntry = (entry) => {
+    try {
+      fsImpl.unlinkSync(path.join(lockPath, entry));
+      return true;
+    } catch (error) {
+      return error?.code === "ENOENT";
+    }
+  };
+  try {
+    for (const entry of fsImpl.readdirSync(lockPath)) {
+      if (entry.startsWith("owner.") && entry.endsWith(".tmp")) {
+        if (!stillOwned() || !unlinkEntry(entry)) {
+          return false;
+        }
+      }
+    }
+    if (!stillOwned() || !unlinkEntry(LOCK_OWNER_FILE)) {
+      return false;
+    }
+    if (fsImpl.statSync(lockPath).ino !== dirIno) {
+      return false;
+    }
+    fsImpl.rmdirSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function removeOwnerlessStaleDir(dirPath, staleMs, expectedIno, fsImpl = fs, guard = null) {
+  try {
+    const stat = fsImpl.statSync(dirPath);
+    if (stat.ino !== expectedIno || Date.now() - stat.mtimeMs <= staleMs) {
+      return false;
+    }
+    if (readLockOwner(dirPath, fsImpl) !== null) {
+      return false;
+    }
+    const orphanTemps = [];
+    for (const entry of fsImpl.readdirSync(dirPath)) {
+      const match = /^owner\.(\d+)\.[0-9a-f]+\.tmp$/.exec(entry);
+      if (!match) {
+        return false;
+      }
+      const pid = Number(match[1]);
+      if (isOwnerPidAlive(pid)) {
+        return false;
+      }
+      const entryPath = path.join(dirPath, entry);
+      const entryStat = fsImpl.statSync(entryPath);
+      if (Date.now() - entryStat.mtimeMs <= staleMs) {
+        return false;
+      }
+      orphanTemps.push(entryPath);
+    }
+    if (guard && !guard()) {
+      return false;
+    }
+    const recheck = fsImpl.statSync(dirPath);
+    if (recheck.ino !== expectedIno || Date.now() - recheck.mtimeMs <= staleMs || readLockOwner(dirPath, fsImpl) !== null) {
+      return false;
+    }
+    for (const tmpPath of orphanTemps) {
+      removeIfExists(tmpPath);
+    }
+    if (guard && !guard()) {
+      return false;
+    }
+    if (fsImpl.statSync(dirPath).ino !== expectedIno || readLockOwner(dirPath, fsImpl) !== null) {
+      return false;
+    }
+    fsImpl.rmdirSync(dirPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryReclaimStaleLock(lockPath, staleMs, fsImpl = fs) {
+  const reclaimPath = `${lockPath}.reclaim`;
+  let stat;
+  try {
+    stat = fsImpl.statSync(lockPath);
+  } catch {
+    return false;
+  }
+  if (Date.now() - stat.mtimeMs <= staleMs) {
+    return false;
+  }
+  const initialOwner = readLockOwner(lockPath, fsImpl);
+  if (initialOwner && isOwnerPidAlive(initialOwner.pid)) {
+    return false;
+  }
+
+  const reclaimNonce = randomBytes(8).toString("hex");
+  let reclaimHeld = false;
+  try {
+    fsImpl.mkdirSync(reclaimPath);
+    let reclaimIno = null;
+    try {
+      reclaimIno = fsImpl.statSync(reclaimPath).ino;
+      const wrote = writeLockOwnerExclusive(
+        reclaimPath,
+        { pid: process.pid, nonce: reclaimNonce, acquiredAt: nowIso() },
+        reclaimIno,
+        fsImpl
+      );
+      if (!wrote.ok) {
+        return false;
+      }
+      reclaimHeld = true;
+    } catch {
+      if (reclaimIno !== null) {
+        removeEmptyDirIfMatchingIno(reclaimPath, reclaimIno, fsImpl);
+      }
+      return false;
+    }
+  } catch {
+    const reclaimStaleMs = Math.max(staleMs * 2, 1000);
+    try {
+      const reclaimStat = fsImpl.statSync(reclaimPath);
+      if (Date.now() - reclaimStat.mtimeMs > reclaimStaleMs) {
+        const reclaimOwner = readLockOwner(reclaimPath, fsImpl);
+        if (reclaimOwner) {
+          if (!isOwnerPidAlive(reclaimOwner.pid)) {
+            removeOwnedLockDir(reclaimPath, reclaimOwner.nonce, fsImpl);
+          }
+        } else {
+          removeOwnerlessStaleDir(reclaimPath, reclaimStaleMs, reclaimStat.ino, fsImpl);
+        }
+      }
+    } catch {
+      // Another reclaimer released it or it is busy.
+    }
+    return false;
+  }
+
+  try {
+    const stillOwnsReclaim = () => readLockOwner(reclaimPath, fsImpl)?.nonce === reclaimNonce;
+    if (!stillOwnsReclaim()) {
+      return false;
+    }
+    let confirmedStat;
+    try {
+      confirmedStat = fsImpl.statSync(lockPath);
+    } catch {
+      return false;
+    }
+    if (Date.now() - confirmedStat.mtimeMs <= staleMs || confirmedStat.ino !== stat.ino) {
+      return false;
+    }
+    const confirmedOwner = readLockOwner(lockPath, fsImpl);
+    if (!confirmedOwner) {
+      // Ownerless stale dir (crashed between mkdirSync and writing owner.json,
+      // potentially leaving an orphaned owner.<pid>.<nonce>.tmp behind).
+      if (!initialOwner) {
+        return removeOwnerlessStaleDir(lockPath, staleMs, stat.ino, fsImpl, stillOwnsReclaim);
+      }
+      return false;
+    }
+    if (isOwnerPidAlive(confirmedOwner.pid)) {
+      return false;
+    }
+    if (!initialOwner || confirmedOwner.nonce !== initialOwner.nonce) {
+      return false;
+    }
+    if (!stillOwnsReclaim()) {
+      return false;
+    }
+    return removeOwnedLockDir(lockPath, initialOwner.nonce, fsImpl);
+  } catch {
+    return false;
+  } finally {
+    if (reclaimHeld) {
+      removeOwnedLockDir(reclaimPath, reclaimNonce, fsImpl);
+    }
+  }
+}
+
 /**
  * Run `fn` while holding the state lock.
  *
  * `mkdir` is atomic on every platform that matters, which makes it the cheapest
- * mutex available to a short-lived CLI process. Waiting is bounded and failure
- * to acquire is not fatal: a background run must not die because a sibling is
- * writing. Without the lock, two processes read-modify-write the same file and
- * the slower one silently drops whatever the faster one added.
+ * mutex available to a short-lived CLI process. Each holder records its `pid`
+ * and a cryptographic `nonce` inside the lock directory so a live owner is
+ * never evicted and neither stale reclamation nor `finally` can remove another
+ * process's lock. On timeout, `StateLockTimeoutError` is thrown and `fn` is
+ * never invoked.
  */
-function withStateLock(workspaceRoot, fn) {
+export function withStateLock(
+  workspaceRoot,
+  fn,
+  { timeoutMs = LOCK_TIMEOUT_MS, pollMs = LOCK_POLL_MS, staleMs = LOCK_TIMEOUT_MS, fsImpl = fs } = {}
+) {
+  ensureStateDir(workspaceRoot);
   const lockPath = `${resolveStateFile(workspaceRoot)}.lock`;
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  const nonce = randomBytes(16).toString("hex");
   let held = false;
 
   while (Date.now() < deadline) {
     try {
-      fs.mkdirSync(lockPath);
+      fsImpl.mkdirSync(lockPath);
+      let dirIno = null;
+      let acquired = false;
+      try {
+        dirIno = fsImpl.statSync(lockPath).ino;
+        const wrote = writeLockOwnerExclusive(
+          lockPath,
+          { pid: process.pid, nonce, acquiredAt: nowIso() },
+          dirIno,
+          fsImpl
+        );
+        acquired = wrote.ok;
+      } catch (error) {
+        if (dirIno !== null) {
+          removeEmptyDirIfMatchingIno(lockPath, dirIno, fsImpl);
+        }
+        throw error;
+      }
+      if (!acquired) {
+        sleepSync(pollMs + Math.floor(Math.random() * Math.max(1, pollMs)));
+        continue;
+      }
       held = true;
       break;
-    } catch {
-      // A lock older than the timeout belonged to a process that died holding
-      // it; nothing else would keep it that long.
-      try {
-        const age = Date.now() - fs.statSync(lockPath).mtimeMs;
-        if (age > LOCK_TIMEOUT_MS) {
-          fs.rmdirSync(lockPath);
-          continue;
-        }
-      } catch {
-        // The holder released it between our attempt and this check.
+    } catch (error) {
+      if (error?.code && error.code !== "EEXIST") {
+        throw error;
       }
-      sleepSync(LOCK_POLL_MS);
+      if (tryReclaimStaleLock(lockPath, staleMs, fsImpl)) {
+        continue;
+      }
+      // Small random jitter breaks lock-step starvation when multiple CLI
+      // processes contend in tight loops.
+      sleepSync(pollMs + Math.floor(Math.random() * Math.max(1, pollMs)));
     }
   }
 
-  // A holder whose section runs longer than the staleness threshold used to be
-  // declared dead and have its lock stolen — eviction over a slow filesystem is
-  // enough. Touching the directory while working says "still alive", so only a
-  // holder that actually died looks stale.
-  const heartbeat = held
-    ? setInterval(() => {
-        try {
-          const now = new Date();
-          fs.utimesSync(lockPath, now, now);
-        } catch {
-          // Lock already gone; nothing to keep alive.
-        }
-      }, Math.max(200, Math.floor(LOCK_TIMEOUT_MS / 4)))
-    : null;
-  heartbeat?.unref?.();
+  if (!held) {
+    throw new StateLockTimeoutError(
+      `Timed out acquiring state lock ${lockPath} after ${timeoutMs}ms.`,
+      { lockPath, timeoutMs }
+    );
+  }
 
+  // `fn` is strictly synchronous, so no timer heartbeat can fire while it runs;
+  // live holders are protected from stale reclamation by `isOwnerPidAlive`.
   try {
-    return fn(held);
-  } finally {
-    clearInterval(heartbeat ?? undefined);
-    if (held) {
-      try {
-        fs.rmdirSync(lockPath);
-      } catch {
-        // Already gone: another process reclaimed it as stale.
-      }
+    const result = fn(true);
+    if (result !== null && (typeof result === "object" || typeof result === "function") && typeof result.then === "function") {
+      throw new TypeError("withStateLock callback must be synchronous (returned a Promise/thenable).");
     }
+    return result;
+  } finally {
+    removeOwnedLockDir(lockPath, nonce, fsImpl);
   }
 }
 
@@ -351,17 +704,150 @@ function sweepStaleTemporaries(filePath) {
   }
 }
 
-export function updateState(workspaceRoot, mutate) {
+function applyTerminalGuard(baseline, next, patch = null) {
+  if (!baseline || !TERMINAL_STATUSES.has(baseline.status)) {
+    return next;
+  }
+  const guarded = { ...next };
+  const patchStatus = patch?.status;
+  const patchHasTerminalStatus = patchStatus !== undefined && TERMINAL_STATUSES.has(patchStatus);
+  // Preserve the PROP-06(a) terminal lattice: `completed` strictly wins over
+  // `failed` / `cancelled`, and delayed non-terminal progress updates never
+  // roll back status/phase/completedAt/pid/usage/errorMessage on any terminal record.
+  const blockCompletedOverride =
+    baseline.status === "completed" && patchStatus !== "completed";
+  const blockNonTerminalRollback =
+    !TERMINAL_STATUSES.has(guarded.status) || !patchHasTerminalStatus;
+  if (blockCompletedOverride || blockNonTerminalRollback) {
+    guarded.status = baseline.status;
+    if (baseline.phase !== undefined) {
+      guarded.phase = baseline.phase;
+    }
+    if (baseline.completedAt !== undefined) {
+      guarded.completedAt = baseline.completedAt;
+    }
+    if (baseline.pid !== undefined) {
+      guarded.pid = baseline.pid;
+    }
+    if (baseline.usage !== undefined) {
+      guarded.usage = baseline.usage;
+    } else {
+      delete guarded.usage;
+    }
+    if (baseline.errorMessage !== undefined) {
+      guarded.errorMessage = baseline.errorMessage;
+    } else {
+      delete guarded.errorMessage;
+    }
+  } else if (baseline.completedAt !== undefined && !guarded.completedAt) {
+    guarded.completedAt = baseline.completedAt;
+  }
+  return guarded;
+}
+
+export function updateState(workspaceRoot, mutate, lockOptions = undefined) {
   ensureStateDir(workspaceRoot);
-  return withStateLock(workspaceRoot, (held) => {
-    const state = loadState(workspaceRoot);
-    mutate(state);
-    // Without the lock another writer may be mid-update, and this view of the
-    // job list is not authoritative enough to delete anyone's files by. The
-    // write still happens — losing a status update is survivable, losing
-    // another run's results is not.
-    return saveState(workspaceRoot, state, { evict: held });
-  });
+  return withStateLock(
+    workspaceRoot,
+    (held) => {
+      const state = loadState(workspaceRoot);
+      if (!state.readable) {
+        throw new Error(
+          `Refusing to update unreadable or corrupted state file: ${resolveStateFile(workspaceRoot)}`
+        );
+      }
+      const previousState = { readable: true, jobs: [...state.jobs] };
+      mutate(state);
+      return saveState(workspaceRoot, state, { evict: held, previousState });
+    },
+    lockOptions
+  );
+}
+
+/**
+ * Update both `state.json` and the job's individual JSON file under one
+ * `withStateLock` critical section, preserving terminal records against late
+ * non-terminal updates and failing closed if `state.json` is corrupted or the
+ * lock times out.
+ */
+export function updateJobRecord(
+  workspaceRoot,
+  jobId,
+  patchOrMutator,
+  { statePatch = null, createJobFile = false, lockOptions = undefined } = {}
+) {
+  ensureStateDir(workspaceRoot);
+  return withStateLock(
+    workspaceRoot,
+    () => {
+      const state = loadState(workspaceRoot);
+      if (!state.readable) {
+        throw new Error(
+          `Refusing to update unreadable or corrupted state file: ${resolveStateFile(workspaceRoot)}`
+        );
+      }
+      const previousState = { readable: true, jobs: [...state.jobs] };
+      const stateIndex = state.jobs.findIndex((job) => job.id === jobId);
+      const stateEntry = stateIndex === -1 ? null : state.jobs[stateIndex];
+      const jobFile = resolveJobFile(workspaceRoot, jobId);
+      const fileExists = fs.existsSync(jobFile);
+      const fileEntry = fileExists ? readJobFile(jobFile) : null;
+
+      const terminalBaseline = TERMINAL_STATUSES.has(stateEntry?.status)
+        ? stateEntry
+        : TERMINAL_STATUSES.has(fileEntry?.status)
+          ? fileEntry
+          : null;
+
+      const current = fileEntry ?? stateEntry ?? { id: jobId };
+      const patch =
+        typeof patchOrMutator === "function" ? patchOrMutator(current) : (patchOrMutator ?? {});
+      const timestamp = nowIso();
+
+      const rawStatePatch = statePatch ?? patch;
+      const nextStateBase = stateEntry ?? { createdAt: timestamp, id: jobId };
+      const nextStateEntry = {
+        ...applyTerminalGuard(
+          terminalBaseline ?? stateEntry,
+          {
+            ...nextStateBase,
+            ...rawStatePatch,
+            id: jobId
+          },
+          rawStatePatch
+        ),
+        updatedAt: timestamp
+      };
+      if (stateIndex === -1) {
+        state.jobs.unshift(nextStateEntry);
+      } else {
+        state.jobs[stateIndex] = nextStateEntry;
+      }
+
+      let nextFileEntry = fileEntry;
+      if (createJobFile || fileExists) {
+        const nextFileBase = fileEntry ?? stateEntry ?? { createdAt: timestamp, id: jobId };
+        nextFileEntry = applyTerminalGuard(
+          terminalBaseline ?? fileEntry,
+          {
+            ...nextFileBase,
+            ...patch,
+            id: jobId
+          },
+          patch
+        );
+      }
+
+      // Commit state.json before jobFile so a write failure (e.g. ENOSPC) on
+      // state.json never leaves jobFile falsely ahead of state.json.
+      const savedState = saveState(workspaceRoot, state, { evict: true, previousState });
+      if (createJobFile || fileExists) {
+        writeFileAtomic(jobFile, `${JSON.stringify(nextFileEntry, null, 2)}\n`);
+      }
+      return { state: savedState, stateJob: nextStateEntry, job: nextFileEntry ?? nextStateEntry };
+    },
+    lockOptions
+  );
 }
 
 export function upsertJob(workspaceRoot, patch) {
@@ -372,7 +858,10 @@ export function upsertJob(workspaceRoot, patch) {
       state.jobs.unshift({ createdAt: timestamp, updatedAt: timestamp, ...patch });
       return;
     }
-    state.jobs[index] = { ...state.jobs[index], ...patch, updatedAt: timestamp };
+    state.jobs[index] = {
+      ...applyTerminalGuard(state.jobs[index], { ...state.jobs[index], ...patch }, patch),
+      updatedAt: timestamp
+    };
   });
 }
 
@@ -388,7 +877,7 @@ export function generateJobId(prefix = "pi") {
 export function writeJobFile(workspaceRoot, jobId, payload) {
   ensureStateDir(workspaceRoot);
   const jobFile = resolveJobFile(workspaceRoot, jobId);
-  fs.writeFileSync(jobFile, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  writeFileAtomic(jobFile, `${JSON.stringify(payload, null, 2)}\n`);
   return jobFile;
 }
 

@@ -4,6 +4,7 @@ import process from "node:process";
 import { recordJobSafely } from "./db.mjs";
 import { wasTruncated } from "./pi.mjs";
 import {
+  StateLockTimeoutError,
   ensureStateDir,
   listJobs,
   listJobsEverywhere,
@@ -11,8 +12,7 @@ import {
   readJobFile,
   resolveJobFile,
   resolveJobLogFile,
-  upsertJob,
-  writeJobFile
+  updateJobRecord
 } from "./state.mjs";
 
 export const SESSION_ID_ENV = "PI_COMPANION_SESSION_ID";
@@ -72,7 +72,7 @@ export function appendLogBlock(logFile, title, body) {
  * Progress sink: mirrors events into the job log, the job record and,
  * optionally, stderr so a foreground run shows life.
  */
-export function createProgressReporter({ workspaceRoot, jobId, logFile, stderr = false }) {
+export function createProgressReporter({ workspaceRoot, jobId, logFile, stderr = false, lockOptions = undefined }) {
   let lastPhase = null;
   let lastUsageKey = null;
 
@@ -98,22 +98,29 @@ export function createProgressReporter({ workspaceRoot, jobId, logFile, stderr =
     if (!phaseChanged && !usageChanged) {
       return;
     }
-    if (phaseChanged) {
-      lastPhase = phase;
-    }
-    if (usageChanged) {
-      lastUsageKey = usageKey;
-    }
 
     const patch = {
       id: jobId,
       ...(phaseChanged ? { phase } : {}),
       ...(usageChanged ? { usage } : {})
     };
-    upsertJob(workspaceRoot, patch);
-    const jobFile = resolveJobFile(workspaceRoot, jobId);
-    if (fs.existsSync(jobFile)) {
-      writeJobFile(workspaceRoot, jobId, { ...readJobFile(jobFile), ...patch });
+    try {
+      updateJobRecord(workspaceRoot, jobId, patch, { lockOptions });
+      if (phaseChanged) {
+        lastPhase = phase;
+      }
+      if (usageChanged) {
+        lastUsageKey = usageKey;
+      }
+    } catch (error) {
+      if (error instanceof StateLockTimeoutError) {
+        appendLogLine(logFile, `Warning: skipped progress update (${error.message})`);
+        if (stderr) {
+          process.stderr.write(`[pi] Skipped progress update: ${error.message}\n`);
+        }
+        return;
+      }
+      throw error;
     }
   };
 }
@@ -367,7 +374,7 @@ export function createJobRecord(base, env = process.env) {
  * Execute a job while keeping its on-disk record in sync, so /pi:status and
  * /pi:result stay meaningful for background runs and crashes alike.
  */
-export async function runTrackedJob(job, runner) {
+export async function runTrackedJob(job, runner, { lockOptions = undefined } = {}) {
   const running = {
     ...job,
     status: "running",
@@ -375,83 +382,117 @@ export async function runTrackedJob(job, runner) {
     startedAt: nowIso(),
     pid: process.pid
   };
-  writeJobFile(job.workspaceRoot, job.id, running);
-  upsertJob(job.workspaceRoot, running);
+  updateJobRecord(job.workspaceRoot, job.id, running, { createJobFile: true, lockOptions });
   // The journal is written at the two moments that matter — a run appearing and
   // a run ending — rather than on every progress event: it exists for history,
   // while live status is read from the JSON record.
   recordJobSafely(running);
 
+  let execution;
   try {
-    const execution = await runner();
-    // A non-zero exit with an answer already produced is not the same failure as
-    // a run that produced nothing: opencode-go ends streams without a
-    // finish_reason and pi exits non-zero, while the agent has delivered a full
-    // response and the tokens are recorded. Counting those as failures put the
-    // provider at 0% success in a comparison it had actually completed.
-    const delivered = Boolean(String(execution.text ?? "").trim()) || Number(execution.usage?.output ?? 0) > 0;
-    // Only a stream that ended without saying why counts as cosmetic. Any other
-    // error — a 500 from the provider, a rejected command, a write that failed —
-    // is a real failure even if the model had already said something, and
-    // recording it as success poisoned exactly the comparisons degraded exists
-    // for. External kills (OOM, `sandbox clean`, docker restart) arrive as a
-    // signal with no error text, and those stay failures too.
-    const cosmetic =
-      (execution.errors ?? []).length > 0 &&
-      (execution.errors ?? []).every((message) => /finish_reason|stream ended/i.test(String(message)));
-    const degraded = execution.exitStatus !== 0 && delivered && cosmetic && !execution.timedOut && !execution.aborted;
-    const status = execution.exitStatus === 0 || degraded ? "completed" : execution.aborted ? "cancelled" : "failed";
-    // A run whose LAST answer was cut off at the output ceiling has not
-    // finished, whatever its exit code says. The truncated response ends mid
-    // tool call; the agent discards the call and keeps the text, so the run
-    // settles on a sentence of intent — "now let me wire this up" — and exits
-    // zero with the work undone. Every such run in one epic's journal reported
-    // success: nine of them were genuinely unfinished, and the ones that were
-    // caught were caught by hand. A truncation earlier in the run is a
-    // different thing — it costs tokens and a retry, and the run goes on —
-    // which is why only the last one is judged here.
-    //
-    // Judged on what the agent itself reported (`wasTruncated` prefers
-    // `stopReason`), not on the proxy's tally: the proxy exists only in a
-    // sandboxed run, so reading it alone left every unsandboxed run — the
-    // default — with a tick on work that stopped mid-sentence.
-    const truncated = status === "completed" && wasTruncated(execution);
+    execution = await runner();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     const completedAt = nowIso();
-    const record = {
-      ...running,
-      status,
-      phase: status === "completed" ? (truncated ? "truncated" : "done") : status === "cancelled" ? "cancelled" : "failed",
-      pid: null,
-      completedAt,
-      sessionId: execution.sessionId ?? null,
-      model: execution.model ?? running.model ?? null,
-      usage: execution.usage ?? null,
-      // Counters and timings the journal has columns for. Without them the
-      // table stored zeroes for every run and could answer nothing about how a
-      // model actually behaves — only how many tokens it moved.
-      turns: execution.turns ?? 0,
-      toolCalls: Array.isArray(execution.toolCalls) ? execution.toolCalls.length : (execution.toolCalls ?? 0),
-      toolErrors: execution.toolErrors ?? 0,
-      timing: execution.timing ?? null,
-      peakContext: execution.peakContext ?? 0,
-      thinkingChars: execution.thinkingChars ?? 0,
-      // Lines and files the run moved through its own tools: what it read
-      // before changing anything, and how much it changed.
-      agentWork: execution.agentWork ?? null,
-      // How many times the run continued itself past the output ceiling. A run
-      // rescued repeatedly finished, but it says something about the model that
-      // a clean run does not.
-      recoveredTruncations: execution.recoveredTruncations ?? 0,
-      degraded,
-      // What the run did to the working tree, measured while it still looked
-      // the way the agent left it.
-      changes: execution.changes ?? null,
-      summary: execution.summary ?? null,
-      rendered: execution.rendered ?? null,
-      errors: execution.errors ?? []
-    };
-    writeJobFile(job.workspaceRoot, job.id, record);
-    upsertJob(job.workspaceRoot, {
+    const saved = updateJobRecord(
+      job.workspaceRoot,
+      job.id,
+      (current) => ({
+        ...(current ?? running),
+        status: "failed",
+        phase: "failed",
+        pid: null,
+        completedAt,
+        errorMessage: message
+      }),
+      {
+        createJobFile: true,
+        lockOptions,
+        statePatch: {
+          id: job.id,
+          status: "failed",
+          phase: "failed",
+          pid: null,
+          completedAt,
+          errorMessage: message
+        }
+      }
+    );
+    recordJobSafely(saved.job);
+    appendLogLine(job.logFile, `Failed: ${message}`);
+    throw error;
+  }
+
+  // A non-zero exit with an answer already produced is not the same failure as
+  // a run that produced nothing: opencode-go ends streams without a
+  // finish_reason and pi exits non-zero, while the agent has delivered a full
+  // response and the tokens are recorded. Counting those as failures put the
+  // provider at 0% success in a comparison it had actually completed.
+  const delivered = Boolean(String(execution.text ?? "").trim()) || Number(execution.usage?.output ?? 0) > 0;
+  // Only a stream that ended without saying why counts as cosmetic. Any other
+  // error — a 500 from the provider, a rejected command, a write that failed —
+  // is a real failure even if the model had already said something, and
+  // recording it as success poisoned exactly the comparisons degraded exists
+  // for. External kills (OOM, `sandbox clean`, docker restart) arrive as a
+  // signal with no error text, and those stay failures too.
+  const cosmetic =
+    (execution.errors ?? []).length > 0 &&
+    (execution.errors ?? []).every((message) => /finish_reason|stream ended/i.test(String(message)));
+  const degraded = execution.exitStatus !== 0 && delivered && cosmetic && !execution.timedOut && !execution.aborted;
+  const status = execution.exitStatus === 0 || degraded ? "completed" : execution.aborted ? "cancelled" : "failed";
+  // A run whose LAST answer was cut off at the output ceiling has not
+  // finished, whatever its exit code says. The truncated response ends mid
+  // tool call; the agent discards the call and keeps the text, so the run
+  // settles on a sentence of intent — "now let me wire this up" — and exits
+  // zero with the work undone. Every such run in one epic's journal reported
+  // success: nine of them were genuinely unfinished, and the ones that were
+  // caught were caught by hand. A truncation earlier in the run is a
+  // different thing — it costs tokens and a retry, and the run goes on —
+  // which is why only the last one is judged here.
+  //
+  // Judged on what the agent itself reported (`wasTruncated` prefers
+  // `stopReason`), not on the proxy's tally: the proxy exists only in a
+  // sandboxed run, so reading it alone left every unsandboxed run — the
+  // default — with a tick on work that stopped mid-sentence.
+  const truncated = status === "completed" && wasTruncated(execution);
+  const completedAt = nowIso();
+  const record = {
+    ...running,
+    status,
+    phase: status === "completed" ? (truncated ? "truncated" : "done") : status === "cancelled" ? "cancelled" : "failed",
+    pid: null,
+    completedAt,
+    sessionId: execution.sessionId ?? null,
+    model: execution.model ?? running.model ?? null,
+    usage: execution.usage ?? null,
+    // Counters and timings the journal has columns for. Without them the
+    // table stored zeroes for every run and could answer nothing about how a
+    // model actually behaves — only how many tokens it moved.
+    turns: execution.turns ?? 0,
+    toolCalls: Array.isArray(execution.toolCalls) ? execution.toolCalls.length : (execution.toolCalls ?? 0),
+    toolErrors: execution.toolErrors ?? 0,
+    timing: execution.timing ?? null,
+    peakContext: execution.peakContext ?? 0,
+    thinkingChars: execution.thinkingChars ?? 0,
+    // Lines and files the run moved through its own tools: what it read
+    // before changing anything, and how much it changed.
+    agentWork: execution.agentWork ?? null,
+    // How many times the run continued itself past the output ceiling. A run
+    // rescued repeatedly finished, but it says something about the model that
+    // a clean run does not.
+    recoveredTruncations: execution.recoveredTruncations ?? 0,
+    degraded,
+    // What the run did to the working tree, measured while it still looked
+    // the way the agent left it.
+    changes: execution.changes ?? null,
+    summary: execution.summary ?? null,
+    rendered: execution.rendered ?? null,
+    errors: execution.errors ?? []
+  };
+  const saved = updateJobRecord(job.workspaceRoot, job.id, record, {
+    createJobFile: true,
+    lockOptions,
+    statePatch: {
       id: job.id,
       status,
       phase: record.phase,
@@ -460,49 +501,27 @@ export async function runTrackedJob(job, runner) {
       sessionId: record.sessionId,
       model: record.model,
       summary: record.summary
-    });
-    // The answer goes to the journal but not into the job file: the rendered
-    // report there already contains it, and storing both doubles every record.
-    // Same for the proxy roll-up and the slot wait — numbers for the reports,
-    // not state anyone reads back from a job file.
-    recordJobSafely({
-      ...record,
-      text: execution.text ?? null,
-      proxyStats: execution.proxyStats ?? null,
-      slotWaitMs: execution.slotWaitMs ?? 0,
-      // Движок json (runPiTurn) эти четыре поля не считает вовсе — их нет в
-      // execution ни ключом, ни значением. `?? 0` здесь склеивал бы «не
-      // измерено» с настоящим нулём rpc-движка (модель без рассуждения, ни
-      // одного пустого хода); undefined честно доезжает до jobToRow, который
-      // превращает его в SQL NULL, а не в нуль, читаемый в отчёте как замер.
-      thinkP50Chars: execution.thinkP50Chars,
-      thinkMaxChars: execution.thinkMaxChars,
-      turnsIdle: execution.turnsIdle,
-      loopNudges: execution.loopNudges
-    });
-    appendLogBlock(job.logFile, "Final output", execution.rendered);
-    return execution;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...(readStoredJob(job.workspaceRoot, job.id) ?? running),
-      status: "failed",
-      phase: "failed",
-      pid: null,
-      completedAt,
-      errorMessage: message
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: "failed",
-      phase: "failed",
-      pid: null,
-      completedAt,
-      errorMessage: message
-    });
-    recordJobSafely({ ...running, status: "failed", phase: "failed", completedAt, errorMessage: message });
-    appendLogLine(job.logFile, `Failed: ${message}`);
-    throw error;
-  }
+    }
+  });
+  // The answer goes to the journal but not into the job file: the rendered
+  // report there already contains it, and storing both doubles every record.
+  // Same for the proxy roll-up and the slot wait — numbers for the reports,
+  // not state anyone reads back from a job file.
+  recordJobSafely({
+    ...saved.job,
+    text: execution.text ?? null,
+    proxyStats: execution.proxyStats ?? null,
+    slotWaitMs: execution.slotWaitMs ?? 0,
+    // Движок json (runPiTurn) эти четыре поля не считает вовсе — их нет в
+    // execution ни ключом, ни значением. `?? 0` здесь склеивал бы «не
+    // измерено» с настоящим нулём rpc-движка (модель без рассуждения, ни
+    // одного пустого хода); undefined честно доезжает до jobToRow, который
+    // превращает его в SQL NULL, а не в нуль, читаемый в отчёте как замер.
+    thinkP50Chars: execution.thinkP50Chars,
+    thinkMaxChars: execution.thinkMaxChars,
+    turnsIdle: execution.turnsIdle,
+    loopNudges: execution.loopNudges
+  });
+  appendLogBlock(job.logFile, "Final output", execution.rendered);
+  return execution;
 }

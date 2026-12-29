@@ -1,0 +1,314 @@
+{
+  "suite": "wave-a-security-vectors",
+  "linked": ["@ФТ-8", "@ФТ-10", "@ФТ-11"],
+  "cases": [
+    {
+      "id": "REDACT-01-glpat",
+      "input": {
+        "kind": "redaction",
+        "text_parts": ["token=gl", "pat-AbCdEf1234567890_xyz"]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["gl", "pat-AbCdEf1234567890_xyz"],
+          ["gl", "pat-"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-02-glsa",
+      "input": {
+        "kind": "redaction",
+        "text_parts": ["agent=gl", "sa_0123456789abcdef_secret99"]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["gl", "sa_0123456789abcdef_secret99"],
+          ["gl", "sa_"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-03-github-pat",
+      "input": {
+        "kind": "redaction",
+        "text_parts": ["gh=github", "_pat_", "11AAAAAA_0123456789abcdef0123456789"]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["github", "_pat_", "11AAAAAA_0123456789abcdef0123456789"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-04-ghp-gho",
+      "input": {
+        "kind": "redaction",
+        "text_parts": [
+          "gh", "p_0123456789abcdef0123456789abcdef0123 ",
+          "gh", "o_0123456789abcdef0123456789abcdef0123"
+        ]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["gh", "p_0123456789abcdef0123456789abcdef0123"],
+          ["gh", "o_0123456789abcdef0123456789abcdef0123"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-05-aiza",
+      "input": {
+        "kind": "redaction",
+        "text_parts": ["key=AI", "zaSyDummyKeyValue1234567890abcd"]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["AI", "zaSyDummyKeyValue1234567890abcd"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-06-pss",
+      "input": {
+        "kind": "redaction",
+        "text_parts": ["PHASE_TOKEN=ps", "s_service:v2:0123456789abcdef01234567"]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["ps", "s_service:v2:0123456789abcdef01234567"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-07-xoxb-xoxp",
+      "input": {
+        "kind": "redaction",
+        "text_parts": [
+          "slack=xo", "xb-1234567890-123456789012-AbCdEfGhIjKlMnOpQrStUvWx ",
+          "xo", "xp-1234567890-123456789012-AbCdEfGhIjKlMnOpQrStUvWx"
+        ]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["AbCdEfGhIjKlMnOpQrStUvWx"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-08-aws-akia-asia",
+      "input": {
+        "kind": "redaction",
+        "text_parts": ["AK", "IAIOSFODNN7EXAMPLE and AS", "IAIOSFODNN7EXAMPLE"]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["AK", "IAIOSFODNN7EXAMPLE"],
+          ["AS", "IAIOSFODNN7EXAMPLE"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-09-basic-bearer",
+      "input": {
+        "kind": "redaction",
+        "text_parts": [
+          "Authorization: Basic ZGVwbG95", "OnMzY3IzdA== and Authorization: Bearer eyJ",
+          "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123456789"
+        ]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["ZGVwbG95", "OnMzY3IzdA=="],
+          ["eyJ", "hbGciOiJIUzI1NiJ9"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-10-pem-multiline",
+      "input": {
+        "kind": "redaction",
+        "text_parts": [
+          "-----BE", "GIN RSA PRIVATE KEY-----\n",
+          "MIIEow", "IBAAKCAQEAtEstBoDy123456\n",
+          "-----E", "ND RSA PRIVATE KEY-----"
+        ]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["MIIEow", "IBAAKCAQEAtEstBoDy123456"],
+          ["BE", "GIN RSA PRIVATE KEY"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-11-url-creds",
+      "input": {
+        "kind": "redaction",
+        "text_parts": ["https://deploy:", "s3cr3tP4ss", "@registry.internal.local/app"]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["s3cr3tP4ss"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-12-kv-assign",
+      "input": {
+        "kind": "redaction",
+        "text_parts": ["pass", "word=hunter2 ", "api_", "key=key12345 ", "sec", "ret=sec98765 ", "tok", "en=tok55555"]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["hunter2"],
+          ["key12345"],
+          ["sec98765"],
+          ["tok55555"]
+        ]
+      }
+    },
+    {
+      "id": "REDACT-13-legacy-sk-mk",
+      "input": {
+        "kind": "redaction",
+        "text_parts": [
+          "openai=sk", "-proj-0123456789abcdef0123456789abcdef ",
+          "muninn=mk", "_0123456789abcdef0123456789"
+        ]
+      },
+      "expected": {
+        "redacted": true,
+        "must_not_contain_parts": [
+          ["sk", "-proj-0123456789abcdef0123456789abcdef"],
+          ["mk", "_0123456789abcdef0123456789"]
+        ]
+      }
+    },
+    {
+      "id": "REF-01-valid",
+      "input": { "kind": "git_ref_allowlist", "ref": "feature/PRO-123_fix.v2" },
+      "expected": { "allowed": true }
+    },
+    {
+      "id": "REF-02-leading-dash",
+      "input": { "kind": "git_ref_allowlist", "ref": "--upload-pack=evil" },
+      "expected": { "allowed": false }
+    },
+    {
+      "id": "REF-03-cmd-subst",
+      "input": { "kind": "git_ref_allowlist", "ref": "fix/$(touch /tmp/pwn)" },
+      "expected": { "allowed": false }
+    },
+    {
+      "id": "REF-04-semicolon-lf",
+      "input": { "kind": "git_ref_allowlist", "ref": "feature/ok\n;id" },
+      "expected": { "allowed": false }
+    },
+    {
+      "id": "PROJ-01-dotdot",
+      "input": { "kind": "archive_project", "project": ".." },
+      "expected": { "allowed": false }
+    },
+    {
+      "id": "PROJ-02-leading-dash",
+      "input": { "kind": "archive_project", "project": "-flag" },
+      "expected": { "allowed": false }
+    },
+    {
+      "id": "PROJ-03-valid",
+      "input": { "kind": "archive_project", "project": "restaff_core-2" },
+      "expected": { "allowed": true }
+    },
+    {
+      "id": "GITPROXY-01-pct2f-dotdot",
+      "input": {
+        "kind": "git_proxy_request",
+        "method": "GET",
+        "url": "/forge.local/org%2f..%2fadmin/repo.git/info/refs?service=git-upload-pack"
+      },
+      "expected": { "status": 400, "upstream_calls": 0 }
+    },
+    {
+      "id": "GITPROXY-02-double-encode",
+      "input": {
+        "kind": "git_proxy_request",
+        "method": "GET",
+        "url": "/forge.local/org%252f..%252fadmin/repo.git/info/refs?service=git-upload-pack"
+      },
+      "expected": { "status": 400, "upstream_calls": 0 }
+    },
+    {
+      "id": "GITPROXY-03-dup-service",
+      "input": {
+        "kind": "git_proxy_request",
+        "method": "GET",
+        "url": "/forge.local/org/repo.git/info/refs?service=git-upload-pack&service=git-receive-pack"
+      },
+      "expected": { "status": 400, "upstream_calls": 0 }
+    },
+    {
+      "id": "GITPROXY-04-bad-percent-and-encoded-key",
+      "input": {
+        "kind": "git_proxy_request",
+        "method": "GET",
+        "url": "/forge.local/org%ZZ/repo.git/info/refs?service=git-upload-pack&%73ervice=git-receive-pack"
+      },
+      "expected": { "status": 400, "upstream_calls": 0 }
+    },
+    {
+      "id": "GITPROXY-05-empty-service",
+      "input": {
+        "kind": "git_proxy_request",
+        "method": "GET",
+        "url": "/forge.local/org/repo.git/info/refs?service="
+      },
+      "expected": { "status": 400, "upstream_calls": 0 }
+    },
+    {
+      "id": "CREDPROXY-01-non-json",
+      "input": {
+        "kind": "cred_proxy_request",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "content_type": "text/plain",
+        "body": "{\"model\":\"x\"}"
+      },
+      "expected": { "status": 400, "upstream_calls": 0 }
+    },
+    {
+      "id": "CREDPROXY-02-no-model",
+      "input": {
+        "kind": "cred_proxy_request",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "content_type": "application/json",
+        "body": "{\"messages\":[]}"
+      },
+      "expected": { "status": 400, "upstream_calls": 0 }
+    },
+    {
+      "id": "CREDPROXY-03-empty-model-and-url-variant",
+      "input": {
+        "kind": "cred_proxy_request",
+        "method": "POST",
+        "path": "//v1/chat/completions?stream=true",
+        "content_type": "application/json",
+        "body": "{\"model\":\"   \"}"
+      },
+      "expected": { "status": 400, "upstream_calls": 0 }
+    }
+  ]
+}

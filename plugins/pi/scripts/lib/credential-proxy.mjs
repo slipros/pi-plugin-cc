@@ -697,7 +697,8 @@ export async function startCredentialProxy({
   onWarning = null,
   // Telemetry is written per run, so the proxy has to know which run it serves.
   // Without an id nothing is recorded rather than orphaned rows accumulating.
-  jobId = null
+  jobId = null,
+  env = process.env
 } = {}) {
   const endpoint = await resolveProviderEndpoint(homeDir, provider, model);
   const credential = credentialOf(authEntry);
@@ -706,7 +707,7 @@ export async function startCredentialProxy({
   }
 
   const recorder = createRequestRecorder(jobId);
-  const trace = resolveTraceContext(jobId);
+  const trace = resolveTraceContext(jobId, env);
   const token = `pi-run-${crypto.randomBytes(24).toString("hex")}`;
   // The container is told it is talking to a generic endpoint. Which model
   // actually answers is decided here, so an agent cannot quietly move itself to
@@ -816,6 +817,7 @@ export async function startCredentialProxy({
           parentSpanId: trace.parentSpanId,
           model: realModel || "",
           error: errText,
+          env,
           attrs: { job_id: jobId || "", provider, ...attrs }
         });
       };

@@ -521,7 +521,7 @@ function proxyProviderOf(sandbox) {
   return sandbox?.provider ?? "unknown";
 }
 
-async function openCredentialProxy(sandbox, onProgress, model, jobId = null) {
+async function openCredentialProxy(sandbox, onProgress, model, jobId = null, env = process.env) {
   // `proxyCredentials: false` in a profile opts out — for a provider whose
   // endpoint does something the plain forwarder here does not reproduce.
   if (!isSandboxed(sandbox) || !sandbox.auth || !sandbox.provider || sandbox.proxyCredentials === false) {
@@ -538,7 +538,8 @@ async function openCredentialProxy(sandbox, onProgress, model, jobId = null) {
       onWarning: (message) => onProgress?.({ phase: "working", message }),
       // Ties the per-request telemetry to the run; without it the proxy
       // measures nothing rather than writing rows nothing can be joined to.
-      jobId
+      jobId,
+      env
     });
     if (proxy) {
       onProgress?.({ phase: "starting", message: `Credentials stay on the host: ${sandbox.provider} goes through a run-scoped proxy.` });
@@ -1040,7 +1041,8 @@ export async function runPiTurn({
           gitProxy,
           jobId,
           extraAllowHosts,
-          signal: abortController.signal
+          signal: abortController.signal,
+          env
         });
         egressProxy = turnEgressProxy;
       } finally {
@@ -1309,7 +1311,7 @@ export async function runPiTurn({
     if (signalReceived) {
       throw signalError(signalReceived);
     }
-    proxy = await openCredentialProxy(baseSandbox, onProgress, options.model ?? null, jobId);
+    proxy = await openCredentialProxy(baseSandbox, onProgress, options.model ?? null, jobId, env);
     if (proxy) {
       baseSandbox = {
         ...baseSandbox,

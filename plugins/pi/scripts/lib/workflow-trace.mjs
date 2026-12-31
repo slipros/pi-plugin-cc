@@ -14,6 +14,8 @@ import { redactSecrets, stripAnsi } from "./redact.mjs";
  */
 
 const MAX_LINE_BYTES = 3800;
+const MAX_ERROR_LEN = 200;
+const MAX_REPO_LEN = 240;
 const MAX_ATTR_DEPTH = 2;
 const MAX_ATTR_KEYS = 32;
 const MAX_NESTED_KEYS = 24;
@@ -21,9 +23,12 @@ const MAX_LIST_ITEMS = 12;
 const MAX_STR_LEN = 200;
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
-const DISABLED_VALUES = new Set(["0", "false", "off", "no"]);
-const TEST_PATH_PREFIX_RX = /^\/(?:tmp|var\/tmp|var\/folders|private\/tmp)(?:\/|$)/;
+const DISABLED_TRACE_VALUES = new Set(["0", "false", "off", "no"]);
+const TEST_PATH_PREFIXES = ["/tmp/", "/var/folders/", "/private/tmp/"];
+const EXTRA_TEST_PATH_PREFIX_RX = /^\/(?:tmp|var\/tmp|var\/folders|private\/tmp)\//;
 const TEST_PATH_MARKER_RX = /(?:^|\/)pytest-of-[^/]+(?:\/|$)/;
+const TEST_TMP_MARKER_RE = /(?:\/tmp\/tmp\.|\/tmp\/pytest|\/tmp\/wave\d+-drill|\/var\/folders\/|pytest-of-)/;
+const EXTRA_TEST_ATTR_KEYS = ["cwd", "workdir", "repo", "repo_path", "epic_dir", "epic_root"];
 const TEST_EPICS = new Set([
   "epic_demo",
   "demo",
@@ -34,6 +39,8 @@ const TEST_EPICS = new Set([
   "ep-yo",
   "sample_repo",
   "demo-ledger",
+  "эпика `demo-ledger`",
+  "wave13-drill",
   "test-epic"
 ]);
 const TEST_EPIC_RX = /^(?:DRILL-|test[-_]|scen[-_])/i;
@@ -46,9 +53,31 @@ const EXTRA_REDACT_PATTERNS = [
   ]
 ];
 
-function isEnabled(env = process.env) {
+function safeString(value) {
+  try {
+    return value == null ? "" : String(value);
+  } catch {
+    return "";
+  }
+}
+
+export function firstNonBlank(...candidates) {
+  for (const cand of candidates) {
+    const val = safeString(cand).trim();
+    if (val) {
+      return val;
+    }
+  }
+  return "";
+}
+
+/**
+ * Returns true unless `WORKFLOW_TRACE` is explicitly set to a disabled marker
+ * (`0`, `false`, `off`, or `no`, case-insensitive).
+ */
+export function isEnabled(env = process.env) {
   const raw = safeString(env?.WORKFLOW_TRACE ?? "1").trim().toLowerCase();
-  return !DISABLED_VALUES.has(raw);
+  return !DISABLED_TRACE_VALUES.has(raw);
 }
 
 function defaultTraceDir() {
@@ -99,12 +128,12 @@ function resolveTraceTarget(env = process.env) {
   return { dir, isCustom: !isDefault };
 }
 
-function isTestPath(value) {
+function isExtraTestPath(value) {
   const p = safeString(value).trim();
   if (!p) {
     return false;
   }
-  if (TEST_PATH_PREFIX_RX.test(p) || TEST_PATH_MARKER_RX.test(p)) {
+  if (EXTRA_TEST_PATH_PREFIX_RX.test(p) || TEST_PATH_MARKER_RX.test(p)) {
     return true;
   }
   const tmp = safeString(os.tmpdir()).trim().replace(/\/+$/, "");
@@ -114,7 +143,19 @@ function isTestPath(value) {
   return false;
 }
 
-function isTestEpic(epic) {
+function hasExtraTestPathAttr(rawAttrs) {
+  if (!rawAttrs || typeof rawAttrs !== "object" || Array.isArray(rawAttrs)) {
+    return false;
+  }
+  for (const key of EXTRA_TEST_ATTR_KEYS) {
+    if (isExtraTestPath(rawAttrs[key])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isExtraTestEpic(epic) {
   const ep = safeString(epic).trim();
   if (!ep) {
     return false;
@@ -126,12 +167,19 @@ function randomSpanId() {
   return crypto.randomBytes(6).toString("hex");
 }
 
-function safeString(value) {
-  try {
-    return value == null ? "" : String(value);
-  } catch {
-    return "";
+function sliceText(value, maxLen) {
+  const str = safeString(value);
+  if (str.length <= maxLen) {
+    return str;
   }
+  let end = maxLen;
+  if (end > 0) {
+    const code = str.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return str.slice(0, end);
 }
 
 function safeJsonString(value) {
@@ -186,10 +234,10 @@ function sanitizeAttrValue(value, depth = 0) {
     return Number.isFinite(value) ? value : null;
   }
   if (typeof value === "string") {
-    return redactTraceText(value).slice(0, MAX_STR_LEN);
+    return sliceText(redactTraceText(value), MAX_STR_LEN);
   }
   if (depth >= MAX_ATTR_DEPTH) {
-    return redactTraceText(safeJsonString(value)).slice(0, 120);
+    return sliceText(redactTraceText(safeJsonString(value)), 120);
   }
   if (Array.isArray(value)) {
     const out = value.slice(0, MAX_LIST_ITEMS).map((item) => sanitizeAttrValue(item, depth + 1));
@@ -201,7 +249,7 @@ function sanitizeAttrValue(value, depth = 0) {
   if (typeof value === "object") {
     return sanitizeAttrs(value, depth + 1);
   }
-  return redactTraceText(safeString(value)).slice(0, MAX_STR_LEN);
+  return sliceText(redactTraceText(safeString(value)), MAX_STR_LEN);
 }
 
 function sanitizeAttrs(rawAttrs, depth = 0) {
@@ -212,11 +260,8 @@ function sanitizeAttrs(rawAttrs, depth = 0) {
   const maxKeys = depth === 0 ? MAX_ATTR_KEYS : MAX_NESTED_KEYS;
   const out = {};
   for (const [rawKey, val] of entries.slice(0, maxKeys)) {
-    const key = redactTraceText(rawKey).slice(0, 64);
-    if (!key) {
-      continue;
-    }
-    if (val === undefined) {
+    const key = sliceText(redactTraceText(rawKey), 64);
+    if (!key || val === undefined) {
       continue;
     }
     if (SENSITIVE_KEY_RX.test(key) && val !== null && val !== "" && val !== false) {
@@ -237,10 +282,13 @@ function encodeRecord(rec) {
   if (Buffer.byteLength(line, "utf8") <= MAX_LINE_BYTES) {
     return { record: cur, line };
   }
-  const origAttrs = cur.attrs && typeof cur.attrs === "object" ? cur.attrs : {};
+  const origAttrs = cur.attrs && typeof cur.attrs === "object" && !Array.isArray(cur.attrs) ? cur.attrs : {};
   const compactAttrs = { _truncated: true };
   for (const [k, v] of Object.entries(origAttrs)) {
     const ck = clipUtf8(k, 48);
+    if (!ck) {
+      continue;
+    }
     if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) {
       compactAttrs[ck] = v;
     } else if (typeof v === "string") {
@@ -269,7 +317,7 @@ function encodeRecord(rec) {
     run_id: clipUtf8(cur.run_id, 80),
     epic: clipUtf8(cur.epic, 96),
     task_id: clipUtf8(cur.task_id, 64),
-    repo: clipUtf8(cur.repo, 96),
+    repo: clipUtf8(cur.repo, MAX_REPO_LEN),
     model: clipUtf8(cur.model, 64),
     error: clipUtf8(cur.error, 64),
     attrs: { _truncated: true }
@@ -289,6 +337,7 @@ function encodeRecord(rec) {
     status: clipUtf8(cur.status || "ok", 16),
     duration_ms: cur.duration_ms,
     env: clipUtf8(cur.env, 16),
+    env_explicit: Boolean(cur.env_explicit),
     attrs: { _truncated: true }
   };
   line = `${JSON.stringify(cur)}\n`;
@@ -341,6 +390,76 @@ function writeLineSafe(dir, filePath, payload) {
   return true;
 }
 
+function resolveExplicitEnv(...candidates) {
+  for (const cand of candidates) {
+    const val = safeString(cand).trim().toLowerCase();
+    if (val === "test" || val === "prod") {
+      return val;
+    }
+  }
+  return "";
+}
+
+export function resolveEnvInfo({
+  explicit = "",
+  traceEnv = "",
+  epic = "",
+  repo = "",
+  error = "",
+  attrs = null,
+  cwd = undefined,
+  trustTextMarkers = true,
+  env = process.env
+} = {}) {
+  const raw = resolveExplicitEnv(explicit, traceEnv, env?.WORKFLOW_TRACE_ENV);
+  if (raw) {
+    return { env: raw, envExplicit: true };
+  }
+  if (env?.PYTEST_CURRENT_TEST || env?.UNITTEST_RUNNING || env?.NODE_TEST_CONTEXT) {
+    return { env: "test", envExplicit: false };
+  }
+  const cleanRepo = safeString(repo);
+  if (cleanRepo && TEST_PATH_PREFIXES.some((prefix) => cleanRepo.startsWith(prefix))) {
+    return { env: "test", envExplicit: false };
+  }
+  const cleanEpic = safeString(epic).trim();
+  if (cleanEpic && (TEST_EPICS.has(cleanEpic) || cleanEpic.startsWith("DRILL-"))) {
+    return { env: "test", envExplicit: false };
+  }
+  if (!cleanEpic && trustTextMarkers) {
+    const cleanError = safeString(error);
+    if (cleanError && TEST_TMP_MARKER_RE.test(cleanError)) {
+      return { env: "test", envExplicit: false };
+    }
+    if (attrs && typeof attrs === "object" && !Array.isArray(attrs)) {
+      for (const key of ["target", "path", "cwd", "repo", "workdir", "epic_dir"]) {
+        const val = attrs[key];
+        if (typeof val === "string" && TEST_TMP_MARKER_RE.test(val)) {
+          return { env: "test", envExplicit: false };
+        }
+      }
+    }
+  }
+  let effectiveCwd = "";
+  if (cwd !== undefined && cwd !== null) {
+    effectiveCwd = safeString(cwd);
+  } else {
+    try {
+      effectiveCwd = process.cwd();
+    } catch {
+      effectiveCwd = "";
+    }
+  }
+  if (effectiveCwd && TEST_PATH_PREFIXES.some((prefix) => effectiveCwd.startsWith(prefix))) {
+    return { env: "test", envExplicit: false };
+  }
+  return { env: "prod", envExplicit: false };
+}
+
+export function detectEnv(options = {}) {
+  return resolveEnvInfo(options).env;
+}
+
 function defaultTraceId(fallbackJobId = null, env = process.env) {
   const fromEnv = safeString(env?.WORKFLOW_TRACE_ID).trim();
   if (fromEnv) {
@@ -370,6 +489,7 @@ export function emitWorkflowSpan({
   model = "",
   error = "",
   attrs = {},
+  trustTextMarkers = true,
   env = process.env
 } = {}) {
   try {
@@ -378,36 +498,35 @@ export function emitWorkflowSpan({
     }
     const now = new Date();
     const month = now.toISOString().slice(0, 7);
-    const cleanError = clipUtf8(redactTraceText(error), 500);
-    const resolvedEpic = redactTraceText(safeString(epic || env?.WORKFLOW_TRACE_EPIC || env?.WORKFLOW_EPIC).trim()).slice(0, 96);
-    const resolvedTaskId = redactTraceText(safeString(taskId || env?.WORKFLOW_TRACE_TASK_ID || env?.WORKFLOW_TASK_ID).trim()).slice(0, 64);
-    const resolvedRepo = redactTraceText(safeString(repo || env?.WORKFLOW_TRACE_REPO || env?.WORKFLOW_REPO).trim()).slice(0, 96);
-    const safeAttrs = sanitizeAttrs(attrs);
-    const rawTraceEnv = safeString(traceEnv || env?.WORKFLOW_TRACE_ENV).trim().toLowerCase();
+    const rawError = safeString(error);
+    const rawEpic = firstNonBlank(epic, env?.WORKFLOW_TRACE_EPIC, env?.WORKFLOW_EPIC);
+    const rawTaskId = firstNonBlank(taskId, env?.WORKFLOW_TRACE_TASK_ID, env?.WORKFLOW_TASK_ID);
+    const rawRepo = firstNonBlank(repo, env?.WORKFLOW_TRACE_REPO, env?.WORKFLOW_REPO);
+    const rawAttrs = attrs && typeof attrs === "object" && !Array.isArray(attrs) ? attrs : {};
+    const cleanError = sliceText(redactTraceText(rawError), MAX_ERROR_LEN);
+    const resolvedEpic = sliceText(redactTraceText(rawEpic), 96);
+    const resolvedTaskId = sliceText(redactTraceText(rawTaskId), 64);
+    const resolvedRepo = sliceText(redactTraceText(rawRepo), MAX_REPO_LEN);
+    const safeAttrs = sanitizeAttrs(rawAttrs);
+    const envInfo = resolveEnvInfo({
+      traceEnv,
+      epic: rawEpic,
+      repo: rawRepo,
+      error: rawError,
+      attrs: rawAttrs,
+      trustTextMarkers,
+      env
+    });
     const rawNodeEnv = safeString(env?.NODE_ENV).trim().toLowerCase();
-    let currentCwd = "";
-    try {
-      currentCwd = process.cwd();
-    } catch {
-      currentCwd = "";
-    }
-    const isTestTarget =
-      isTestEpic(resolvedEpic)
-      || isTestPath(resolvedRepo)
-      || isTestPath(attrs?.cwd)
-      || isTestPath(attrs?.workdir)
-      || isTestPath(attrs?.repo)
-      || isTestPath(attrs?.repo_path)
-      || isTestPath(attrs?.epic_dir)
-      || isTestPath(attrs?.epic_root);
-    const resolvedEnv =
-      rawTraceEnv === "test" || isTestTarget
-        ? "test"
-        : rawTraceEnv === "prod"
-          ? "prod"
-          : env?.NODE_TEST_CONTEXT || rawNodeEnv === "test" || isTestPath(currentCwd)
-            ? "test"
-            : "prod";
+    const extraTestLeak =
+      !envInfo.envExplicit
+      && (
+        rawNodeEnv === "test"
+        || isExtraTestPath(rawRepo)
+        || isExtraTestEpic(rawEpic)
+        || (trustTextMarkers && hasExtraTestPathAttr(rawAttrs))
+      );
+    const resolvedEnv = extraTestLeak ? "test" : envInfo.env;
     const target = resolveTraceTarget(env);
     if (resolvedEnv === "test" && !target.isCustom) {
       return null;
@@ -418,24 +537,25 @@ export function emitWorkflowSpan({
       || safeString(env?.WORKFLOW_SESSION_ID).trim()
       || (safeString(env?.ANTIGRAVITY_CONVERSATION_ID).trim() ? `agy:${safeString(env.ANTIGRAVITY_CONVERSATION_ID).trim()}` : "")
       || (rawPiJobId ? (rawPiJobId.includes(":") ? rawPiJobId : `pi:${rawPiJobId}`) : "");
-    const resolvedSessionId = redactTraceText(rawSessionId).slice(0, 80);
-    const attrJobId = safeString(attrs?.job_id || attrs?.pi_job_id).trim();
+    const resolvedSessionId = sliceText(redactTraceText(rawSessionId), 80);
+    const attrJobId = safeString(rawAttrs?.job_id || rawAttrs?.pi_job_id).trim();
     const rawRunId =
       safeString(runId).trim()
       || (attrJobId ? (attrJobId.includes(":") ? attrJobId : `pi:${attrJobId}`) : "")
       || resolvedSessionId;
-    const resolvedRunId = redactTraceText(rawRunId).slice(0, 80);
+    const resolvedRunId = sliceText(redactTraceText(rawRunId), 80);
     const record = {
       v: 1,
       ts: now.toISOString(),
-      trace_id: redactTraceText(safeString(traceId).trim() || defaultTraceId(null, env)).slice(0, 64),
+      trace_id: sliceText(redactTraceText(safeString(traceId).trim() || defaultTraceId(null, env)), 64),
       span_id: safeString(spanId).trim() || randomSpanId(),
-      parent_span_id: redactTraceText(safeString(parentSpanId).trim() || safeString(env?.WORKFLOW_PARENT_SPAN_ID).trim()).slice(0, 64),
+      parent_span_id: sliceText(redactTraceText(safeString(parentSpanId).trim() || safeString(env?.WORKFLOW_PARENT_SPAN_ID).trim()), 64),
       component: safeString(component),
       op: safeString(op),
       status: safeString(status),
       duration_ms: Math.max(0, Math.round(Number(durationMs) || 0)),
       env: resolvedEnv,
+      env_explicit: envInfo.envExplicit,
       session_id: resolvedSessionId || resolvedRunId,
       run_id: resolvedRunId,
       epic: resolvedEpic,

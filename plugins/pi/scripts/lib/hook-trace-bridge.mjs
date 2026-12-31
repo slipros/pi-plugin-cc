@@ -13,7 +13,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { emitWorkflowSpan, resolveTraceContext } from "./workflow-trace.mjs";
+import {
+  emitWorkflowSpan,
+  firstNonBlank,
+  isEnabled as isWorkflowTraceEnabled,
+  resolveTraceContext
+} from "./workflow-trace.mjs";
 
 export const CONTAINER_HOOK_TRACE_FILE = "/pi-traces/hook-events.jsonl";
 const MAX_BRIDGE_BYTES = 512 * 1024;
@@ -70,17 +75,12 @@ function sanitizeAttrs(rawAttrs) {
   return out;
 }
 
-function tracingEnabled(env = process.env) {
-  const raw = String(env?.WORKFLOW_TRACE ?? "1").trim().toLowerCase();
-  return !["0", "false", "off", "no"].includes(raw);
-}
-
 /**
  * Prepare a per-run empty file on the host to bind-mount into the container.
  * Returns `null` when tracing is disabled or file creation fails.
  */
 export function prepareHookTraceBridge({ jobId = null, env = process.env } = {}) {
-  if (!tracingEnabled(env)) {
+  if (!isWorkflowTraceEnabled(env)) {
     return null;
   }
   try {
@@ -115,6 +115,9 @@ export function flushHookTraceBridge(bridge, { jobId = null, cwd = "", env = pro
   }
   let ingested = 0;
   try {
+    if (!isWorkflowTraceEnabled(env)) {
+      return 0;
+    }
     const stat = fs.lstatSync(bridge.hostFile);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0) {
       return 0;
@@ -131,12 +134,12 @@ export function flushHookTraceBridge(bridge, { jobId = null, cwd = "", env = pro
     }
 
     const hostTrace = resolveTraceContext(jobId, env);
-    const repoFallback = cwd ? path.basename(cwd) : "";
+    const repoFallback = firstNonBlank(cwd);
     const normalizedEnv = {
       ...env,
-      WORKFLOW_EPIC: env?.WORKFLOW_TRACE_EPIC || env?.WORKFLOW_EPIC || "",
-      WORKFLOW_TASK_ID: env?.WORKFLOW_TRACE_TASK_ID || env?.WORKFLOW_TASK_ID || "",
-      WORKFLOW_REPO: env?.WORKFLOW_TRACE_REPO || env?.WORKFLOW_REPO || repoFallback
+      WORKFLOW_EPIC: firstNonBlank(env?.WORKFLOW_TRACE_EPIC, env?.WORKFLOW_EPIC),
+      WORKFLOW_TASK_ID: firstNonBlank(env?.WORKFLOW_TRACE_TASK_ID, env?.WORKFLOW_TASK_ID),
+      WORKFLOW_REPO: firstNonBlank(env?.WORKFLOW_TRACE_REPO, env?.WORKFLOW_REPO, repoFallback)
     };
 
     const lines = raw.split("\n");
@@ -173,7 +176,7 @@ export function flushHookTraceBridge(bridge, { jobId = null, cwd = "", env = pro
       }
       attrs.sandbox = true;
 
-      emitWorkflowSpan({
+      const emitted = emitWorkflowSpan({
         component,
         op,
         status,
@@ -184,9 +187,12 @@ export function flushHookTraceBridge(bridge, { jobId = null, cwd = "", env = pro
         repo: normalizedEnv.WORKFLOW_REPO,
         error: redactStr(rec.error ?? "", 200),
         env: normalizedEnv,
+        trustTextMarkers: false,
         attrs
       });
-      ingested += 1;
+      if (emitted) {
+        ingested += 1;
+      }
     }
   } catch {
     // Bridge ingestion must never break a pi run.

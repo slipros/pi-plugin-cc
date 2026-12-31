@@ -736,12 +736,13 @@ export async function startEgressProxy({
   onWarning = null,
   bindAddress = PROXY_BIND_ADDRESS,
   resolveHost = resolveSafeAddress,
-  jobId = null
+  jobId = null,
+  env = process.env
 } = {}) {
   let allowedCount = 0;
   let blockedCount = 0;
   const blockedHosts = new Set();
-  const trace = resolveTraceContext(jobId);
+  const trace = resolveTraceContext(jobId, env);
 
   function recordBlocked(host, port, reason) {
     blockedCount += 1;
@@ -761,6 +762,7 @@ export async function startEgressProxy({
       traceId: trace.traceId,
       parentSpanId: trace.parentSpanId,
       error: reason,
+      env,
       attrs: { job_id: jobId || "", host, port, reason, error_kind: "egress_blocked" }
     });
   }
@@ -960,7 +962,7 @@ function ensureInternalNetwork(networkName, { jobId = null, runDocker = spawnSyn
   return true;
 }
 
-function removeNetwork(networkName, runDocker = spawnSync, { onWarning = null, trace = null, jobId = null } = {}) {
+function removeNetwork(networkName, runDocker = spawnSync, { onWarning = null, trace = null, jobId = null, env = process.env } = {}) {
   if (removeDockerNetwork(networkName, runDocker)) {
     return true;
   }
@@ -979,6 +981,7 @@ function removeNetwork(networkName, runDocker = spawnSync, { onWarning = null, t
     traceId: trace?.traceId,
     parentSpanId: trace?.parentSpanId,
     error: message,
+    env,
     attrs: {
       job_id: jobId || "",
       network: networkName
@@ -1162,7 +1165,7 @@ function portFromUrl(urlString) {
 export async function openEgressProxy(
   sandbox,
   onProgress,
-  { credentialProxy = null, gitProxy = null, jobId = null, extraAllowHosts = [], runDocker = spawnSync, signal = null } = {}
+  { credentialProxy = null, gitProxy = null, jobId = null, extraAllowHosts = [], runDocker = spawnSync, signal = null, env = process.env } = {}
 ) {
   if (!sandbox || sandbox.mode === "none" || sandbox === false) {
     return null;
@@ -1199,13 +1202,14 @@ export async function openEgressProxy(
     allowLocalPorts: policy.allowLocalPorts,
     extraHostPorts,
     jobId,
+    env,
     onWarning: (message) => onProgress?.({ phase: "working", message })
   });
   if (signal?.aborted) {
     await proxy.close();
     throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
   }
-  const trace = resolveTraceContext(jobId);
+  const trace = resolveTraceContext(jobId, env);
   const warn = (message) => {
     try {
       onProgress?.({ phase: "working", message });
@@ -1232,7 +1236,7 @@ export async function openEgressProxy(
   } catch (err) {
     relay?.close();
     if (createdNetwork && perRunNetwork) {
-      removeNetwork(networkName, runDocker, { onWarning: warn, trace, jobId });
+      removeNetwork(networkName, runDocker, { onWarning: warn, trace, jobId, env });
     }
     await proxy.close();
     throw err;
@@ -1262,6 +1266,7 @@ export async function openEgressProxy(
             status: s.blocked > 0 ? "blocked" : "ok",
             traceId: trace.traceId,
             parentSpanId: trace.parentSpanId,
+            env,
             attrs: {
               job_id: jobId || "",
               network: networkName,
@@ -1272,7 +1277,7 @@ export async function openEgressProxy(
           });
           relay?.close();
           if (createdNetwork && perRunNetwork) {
-            removeNetwork(networkName, runDocker, { onWarning: warn, trace, jobId });
+            removeNetwork(networkName, runDocker, { onWarning: warn, trace, jobId, env });
           }
           await proxy.close();
         })();

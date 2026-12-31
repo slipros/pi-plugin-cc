@@ -20,7 +20,7 @@ const MAX_BRIDGE_BYTES = 512 * 1024;
 const MAX_BRIDGE_LINES = 500;
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
-const ALLOWED_OPS = new Set(["deny", "ask", "nudge", "spill", "compaction", "settle", "rewrite", "slow"]);
+const ALLOWED_OPS = new Set(["deny", "ask", "nudge", "inject", "converted", "spill", "compaction", "settle", "rewrite", "slow"]);
 const ALLOWED_STATUSES = new Set(["ok", "blocked", "fail", "error"]);
 const COMP_SAFE_RX = /^[a-zA-Z0-9._-]{1,48}$/;
 const SENSITIVE_KEY_RX = /(?:^|[_-])(?:api[_-]?key|secret|token|password|passwd|access[_-]?key|private[_-]?key|authorization|cookie|credential)(?:$|[_-])/i;

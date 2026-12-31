@@ -85,6 +85,37 @@ test("hook trace bridge redacts secrets in attrs and clamps untrusted op/compone
   }
 });
 
+test("hook trace bridge preserves inject and converted ops while clamping unknown ops", () => {
+  const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-htb-ops-"));
+  const env = { WORKFLOW_TRACE: "1", WORKFLOW_TRACE_DIR: traceDir, WORKFLOW_TRACE_ID: "host-ops-1" };
+  try {
+    const bridge = prepareHookTraceBridge({ jobId: "j-ops", env });
+    fs.writeFileSync(
+      bridge.hostFile,
+      [
+        JSON.stringify({ component: "hook.context-inject", op: "inject", status: "ok" }),
+        JSON.stringify({ component: "hook.output-convert", op: "converted", status: "ok" }),
+        JSON.stringify({ component: "hook.other", op: "unexpected_op", status: "ok" })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const n = flushHookTraceBridge(bridge, { jobId: "j-ops", cwd: "/tmp/r", env });
+    assert.equal(n, 3);
+    const files = fs.readdirSync(traceDir).filter((f) => f.endsWith(".jsonl"));
+    const recs = fs
+      .readFileSync(path.join(traceDir, files[0]), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      recs.map((r) => r.op),
+      ["inject", "converted", "nudge"]
+    );
+  } finally {
+    fs.rmSync(traceDir, { recursive: true, force: true });
+  }
+});
+
 test("hook trace bridge is disabled when WORKFLOW_TRACE=0", () => {
   assert.equal(prepareHookTraceBridge({ jobId: "j1", env: { WORKFLOW_TRACE: "0" } }), null);
 });
